@@ -71,6 +71,18 @@ Here is what it does:
 
 Use the exact GitHub `OWNER/REPO` spelling.
 
+## Signing from a web page
+
+`server/` is an optional page that shows a pull request and signs it with one button, so you can approve from a dashboard you already use. It needs a Linux host on your [Tailscale](https://tailscale.com) network that no agent can log in to.
+
+- The page makes its own key on that host at the first start. The key never leaves it, and approves nothing until you add its public half to a repository's allowed-signers file. The installer prints that half.
+- The GitHub token needs only Contents write and Pull requests read.
+- It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403.
+- Only the page itself can ask for a signature. The dashboard that frames it (`OWNER_SIGN_PARENT`) cannot.
+- It signs the exact commit it showed, with the same checks as the command.
+
+Anyone with root on that host, or who can change what is deployed there, can use the key. Protect this path the way you protect your allowed-signers file. The settings are listed at the top of `server/signer.py`; put them in `app.env` next to `owner-sign` in `/srv/owner-sign` and run `server/install.sh` as root.
+
 ## Setting up a repository
 
 All three example workflows create the same `owner signature` status check on your protected default branch. Pick the one that matches how strict you want to be:
