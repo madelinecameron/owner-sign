@@ -10,6 +10,10 @@ You can require a signature on every PR, or use one of the classifier workflows 
 
 ## How it works
 
+![A change to auth/login.py blocks merging until owner-sign pushes an empty signed commit and the owner signature check passes.](docs/demo.gif)
+
+The demo uses a local signing key and a simulated GitHub PR. The `owner signature` check verifies the commit against your repository's allowed signers independently of GitHub's Verified badge.
+
 ```mermaid
 sequenceDiagram
     participant Agent
