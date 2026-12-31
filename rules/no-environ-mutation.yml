@@ -1,0 +1,12 @@
+id: no-environ-mutation
+language: python
+severity: error
+files: ["tests/**"]
+message: Build the environment as a dict and pass it with env=; do not change os.environ for the test process.
+rule:
+  any:
+    - pattern: os.environ[$KEY] = $VALUE
+    - pattern: os.environ.update($$$ARGS)
+    - pattern: os.environ.setdefault($$$ARGS)
+    - pattern: os.putenv($$$ARGS)
+    - pattern: del os.environ[$KEY]

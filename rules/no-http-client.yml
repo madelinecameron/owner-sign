@@ -1,0 +1,10 @@
+id: no-http-client
+language: bash
+severity: error
+files: ["owner-sign"]
+message: Reach GitHub through gh or git with gh auth git-credential; owner-sign has no HTTP client of its own.
+rule:
+  kind: command
+  has:
+    field: name
+    regex: ^(curl|wget)$

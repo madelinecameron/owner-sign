@@ -1,0 +1,9 @@
+id: printf-not-echo
+language: bash
+severity: error
+message: Print with printf, as owner-sign does; echo treats leading dashes and backslashes inconsistently.
+rule:
+  kind: command
+  has:
+    field: name
+    regex: ^echo$

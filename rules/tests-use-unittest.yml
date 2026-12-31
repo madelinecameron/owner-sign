@@ -1,0 +1,9 @@
+id: tests-use-unittest
+language: python
+severity: error
+files: ["tests/**"]
+message: Tests use the standard library's unittest; make verify runs them with python3 -m unittest.
+rule:
+  any:
+    - pattern: import pytest
+    - pattern: from pytest import $$$NAMES
