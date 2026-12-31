@@ -82,11 +82,12 @@ bare remote) covers:
 
 ## Checking a change
 
-`make verify` runs `bash -n owner-sign` and
-`python3 -B -m unittest discover -s tests -v`, and writes
+`make verify` runs `make conventions` (see `docs/conventions.md`), then
+`bash -n owner-sign` and `python3 -B -m unittest discover -s tests -v`, and
+writes
 `.verify/summary.md` plus one log per step in `.verify/`. `make verify-full`
 runs the same steps. The `Tests` workflow (`.github/workflows/test.yml`) runs
-the same two commands on push and pull request.
+only the syntax check and the tests on push and pull request.
 
 Requirements, from `README.md`: Git 2.34+, OpenSSH 8.8+, Bash and an
 authenticated `gh` for signing; Python 3.11+, Git, Bash and OpenSSH for the

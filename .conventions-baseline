@@ -1,1 +1,1 @@
-# Accepted ast-grep findings: <rule id><TAB><file><TAB><first line>. Rewrite with make conventions-baseline.
+# Accepted ast-grep findings, one line each: <rule id><TAB><file><TAB><matched text as JSON>. Rewrite with make conventions-baseline.

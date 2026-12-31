@@ -7,6 +7,9 @@ VERIFY_SUMMARY := $(VERIFY_DIR)/summary.md
 
 CONVENTIONS_UPSTREAM ?= origin/main
 
+# conventions is defined first; plain make still runs verify.
+.DEFAULT_GOAL := verify
+
 .PHONY: verify verify-full conventions conventions-baseline
 
 # $(call verify_step,name,command): run command with its output in

@@ -16,18 +16,20 @@ first (`usage`, `die`, `validate`, `verify`) and runs the command at top level.
 The script reads its one setting, the signing key path, in a single line:
 `OWNER_SIGNING_KEY`, else `$XDG_CONFIG_HOME/owner-signing/ed25519`, else
 `$HOME/.config/owner-signing/ed25519` (`owner-sign:46`). Everything else comes
-from arguments, which `validate` checks with regular expressions before use
-(`owner-sign:15`).
+from arguments. `validate` checks the reference and the SHA with regular
+expressions before use (`owner-sign:15-18`); the allowed-signers path is only
+checked to be a non-empty file (`owner-sign:23`).
 
 Git settings the script relies on are passed per command with `git -c`, not
 written to a config file: the verifier's trust settings (`owner-sign:31`) and
-the signing settings (`owner-sign:80`).
+the signing settings (`owner-sign:80`). Rule `no-git-config-writes`.
 
 ## GitHub access
 
 The script talks to GitHub through the `gh` CLI with `GH_HOST=github.com`
 (`owner-sign:65`) and through `git` with `gh auth git-credential` as the
-credential helper (`owner-sign:74`). It has no HTTP client of its own.
+credential helper (`owner-sign:74`). It has no HTTP client of its own. Rule
+`no-http-client`.
 
 ## Output, errors and exit codes
 
@@ -36,7 +38,9 @@ credential helper (`owner-sign:74`). It has no HTTP client of its own.
 - Failures go through `die 'message'`, which prints `owner-sign: message` to
   stderr and exits 1 (`owner-sign:10`). Checks are written as
   `condition || die '...'` (`owner-sign:16`). Rule `exit-1-through-die`.
-- Wrong arguments print the usage to stderr and exit 2 (`owner-sign:40`).
+- A wrong number of arguments prints the usage to stderr and exits 2
+  (`owner-sign:40`, `owner-sign:57`). An invalid reference or SHA exits 1
+  through `die` (`owner-sign:16-17`).
 - The script runs under `set -euo pipefail` (`owner-sign:2`), so an unchecked
   failing command also stops it.
 
@@ -44,10 +48,12 @@ There is no logger; the script's output is these lines.
 
 ## Temporary state and data
 
-The script keeps state in Git, not in files of its own. It works in a bare
+`owner-sign --init` creates the persistent signing key pair at the key path,
+with `umask 077` (`owner-sign:47-52`). Signing works in a temporary bare
 repository made with `mktemp -d` and removed by an `EXIT` trap
-(`owner-sign:71`), and runs Git there through the `g` wrapper with
-`git -C "$tmp"` (`owner-sign:74`). There is no database.
+(`owner-sign:71-72`), and runs Git there through the `g` wrapper with
+`git -C "$tmp"` (`owner-sign:74`), not with `cd`. Rule `git-dash-c-not-cd`.
+There is no database.
 
 ## Tests
 
@@ -74,8 +80,8 @@ questions.
 ## Checks
 
 - `make conventions` runs the ast-grep rules in `rules/` (pinned in
-  `requirements-conventions.txt`) and fails on a finding that is not in
-  `.conventions-baseline`. It then runs `qlty smells` against
+  `requirements-conventions.txt`) and fails when a rule, file and matched text
+  occurs more often than in `.conventions-baseline`. It then runs `qlty smells` against
   `origin/main`, which reports duplication and complexity and does not fail
   the step. Its log is `.verify/conventions.log`.
 - After fixing or deliberately accepting findings, `make conventions-baseline`

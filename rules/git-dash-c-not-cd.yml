@@ -1,0 +1,10 @@
+id: git-dash-c-not-cd
+language: bash
+severity: error
+files: ["owner-sign"]
+message: Run Git in another directory with git -C (the g wrapper does), not by changing directory.
+rule:
+  kind: command
+  has:
+    field: name
+    regex: ^(cd|pushd|popd)$

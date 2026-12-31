@@ -1,0 +1,14 @@
+id: no-git-config-writes
+language: bash
+severity: error
+files: ["owner-sign"]
+message: Pass Git settings per command with git -c; do not write them with git config.
+rule:
+  kind: command
+  all:
+    - has:
+        field: name
+        regex: ^(git|g)$
+    - has:
+        field: argument
+        regex: ^config$
