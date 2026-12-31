@@ -68,8 +68,11 @@ allowed-signers file:
 
 ```sh
 bash /path/to/owner-sign --verify 'OWNER/REPO#42' HEAD_SHA /path/to/allowed-signers
-python3 -B -m unittest discover -s tests -v
 ```
+
+To check a change to this repository, run `make verify`. It checks the script's
+syntax, runs the test suite, and writes a summary and per-step logs to
+`.verify/`.
 
 The test suite needs Python 3.11 or newer, Git, Bash, and OpenSSH. It generates
 disposable keys and uses a local Git remote.
