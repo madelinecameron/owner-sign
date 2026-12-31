@@ -37,9 +37,17 @@ Run one test by name:
 python3 -B -m unittest discover -s tests -k stale -v
 ```
 
-The tests run the CLI with a minimal environment that does not pass `TMPDIR`,
-so `mktemp` in `owner-sign` and Git's temporary files go to `/tmp`. They fail
-with "Read-only file system" where `/tmp` is not writable.
+The tests need writable temporary directories in two places:
+
+- `setUp` in `tests/test_owner_sign.py` calls `tempfile.TemporaryDirectory()`
+  in the test process. Python honours `TMPDIR`, then tries `/tmp`, `/var/tmp`,
+  `/usr/tmp` and the working directory. If none is writable, each test fails
+  with "No usable temporary directory found".
+- The tests run the CLI with a minimal environment (`self.env` in `setUp`)
+  that does not pass `TMPDIR`, so `mktemp -d` in `owner-sign` and Git's signing
+  temporary files use `/tmp` even when `TMPDIR` is set. Where `/tmp` is not
+  writable, one error you may see is
+  `mktemp: failed to create directory via template '/tmp/tmp.XXXXXXXXXX': Read-only file system`.
 
 ## Run it
 
