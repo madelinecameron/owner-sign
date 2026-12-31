@@ -1,0 +1,103 @@
+name: Owner signature
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: owner-signature-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: owner signature
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Check sensitive paths and verify approval if matched
+        env:
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          test "$HEAD_REPO" = "$REPO" || { echo 'Approval requires a branch in this repository'; exit 1; }
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          git fetch --no-tags origin "refs/pull/$PR/head"
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA" || { echo 'Pull request head moved'; exit 1; }
+          python3 - <<'PY'
+          import fnmatch
+          import os
+          import pathlib
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          pr = os.environ["PR"]
+          base_sha = os.environ["BASE_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
+
+          always_sensitive = [
+              "owner-sign",
+              ".github/owner-signers",
+              ".github/sensitive-paths",
+              ".github/workflows/*",
+          ]
+
+          rules_file = pathlib.Path(".github/sensitive-paths")
+          if not rules_file.is_file():
+              print("Missing .github/sensitive-paths; failing closed.", file=sys.stderr)
+              sys.exit(1)
+
+          user_patterns = [
+              line.strip()
+              for line in rules_file.read_text(encoding="utf-8").splitlines()
+              if line.strip() and not line.strip().startswith("#")
+          ]
+          if not user_patterns:
+              print(".github/sensitive-paths has no patterns; failing closed.", file=sys.stderr)
+              sys.exit(1)
+
+          patterns = always_sensitive + user_patterns
+
+          diff = subprocess.run(
+              ["git", "diff", "-z", "--no-renames", "--name-only", f"{base_sha}...{head_sha}"],
+              check=True,
+              capture_output=True,
+          )
+          changed = [p.decode("utf-8", "surrogateescape") for p in diff.stdout.split(b"\0") if p]
+
+          def matches(path, pattern):
+              if fnmatch.fnmatchcase(path, pattern):
+                  return True
+              if pattern.startswith("**/"):
+                  return fnmatch.fnmatchcase(path, pattern[3:])
+              return False
+
+          sensitive = [path for path in changed if any(matches(path, pat) for pat in patterns)]
+          if not sensitive:
+              print("No sensitive files changed; owner signature not required.")
+              sys.exit(0)
+
+          print("Sensitive files changed:")
+          for path in sensitive:
+              print(f"  {path}")
+
+          result = subprocess.run(
+              ["bash", "owner-sign", "--verify", f"{repo}#{pr}", head_sha, ".github/owner-signers"],
+          )
+          if result.returncode != 0:
+              print(
+                  f"\nReview the change, then run:\n  owner-sign '{repo}#{pr}' {head_sha}",
+                  file=sys.stderr,
+              )
+              sys.exit(result.returncode)
+          PY

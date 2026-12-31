@@ -6,7 +6,7 @@ When you and your agents share a GitHub account (or use an automation token with
 
 `owner-sign` solves this with a dedicated SSH signing key that lives only on your machine. After you review a PR, you run one command to push an empty, SSH-signed approval commit on top of the exact commit you reviewed. CI verifies the signature, checks that it names the right PR and didn't change any files, and lets the PR merge.
 
-You can require a signature on every PR, or wire `owner-sign --verify` into a path filter or classifier in CI so routine agent PRs merge automatically while sensitive changes wait for your signature.
+You can require a signature on every PR, or use one of the classifier workflows in `examples/` so routine agent PRs merge on their own while sensitive changes wait for your signature.
 
 ## How it works
 
@@ -17,8 +17,8 @@ sequenceDiagram
     participant You as You (signing key)
 
     Agent->>GitHub: Opens PR at commit abc123
-    GitHub-->>GitHub: Check runs (always, or when flagged sensitive)
-    GitHub-->>Agent: Fails: no valid owner signature
+    GitHub-->>GitHub: Check runs (all PRs, path rules, or classifier)
+    GitHub-->>Agent: Fails if sensitive and unsigned
     You->>GitHub: Reviews diff at abc123
     You->>GitHub: owner-sign 'owner/repo#42' abc123...
     Note right of You: Pushes empty SSH-signed commit for #42
@@ -69,10 +69,18 @@ Use the exact GitHub `OWNER/REPO` spelling.
 
 ## Setting up a repository
 
-### Option 1: Require a signature on every PR
+All three example workflows create the same `owner signature` status check on your protected default branch. Pick the one that matches how strict you want to be:
 
-1. Copy `owner-sign` to the root of your target repository and copy `examples/owner-signature.yml` to `.github/workflows/owner-signature.yml`.
-2. Add your public key to `.github/owner-signers` on the protected default branch using the [OpenSSH allowed-signers format][allowed-signers], one line per signer:
+| Example workflow | Requires `owner-sign` when | Extra setup |
+| --- | --- | --- |
+| [`examples/owner-signature.yml`](examples/owner-signature.yml) | Every PR | None |
+| [`examples/owner-signature-paths.yml`](examples/owner-signature-paths.yml) | PR touches a path matching `.github/sensitive-paths` | Copy [`examples/sensitive-paths`](examples/sensitive-paths) to `.github/sensitive-paths` |
+| [`examples/owner-signature-classifier.yml`](examples/owner-signature-classifier.yml) | PR touches gate files or an LLM classifier flags the diff as sensitive | Set `CLASSIFIER_API_KEY` secret (and optional `CLASSIFIER_API_URL` / `CLASSIFIER_MODEL` variables) |
+
+### 1. Add `owner-sign`, your signers file, and one workflow
+
+1. Copy `owner-sign` to the root of your target repository.
+2. Add your public key to `.github/owner-signers` on the default branch using the [OpenSSH allowed-signers format][allowed-signers], one line per signer:
 
    ```text
    owner namespaces="git" ssh-ed25519 AAAA...
@@ -80,34 +88,32 @@ Use the exact GitHub `OWNER/REPO` spelling.
 
    Replace `ssh-ed25519 AAAA...` with the line printed by `owner-sign --init`.
 
-3. Open a test PR from a branch in the repo and confirm the `owner signature` check fails on the unsigned head. Review it, run `owner-sign`, and confirm the check passes on the signed head.
-4. In GitHub branch protection or rulesets for the default branch:
+3. Copy one of the workflows from `examples/` to `.github/workflows/owner-signature.yml`:
+
+   - **Every PR (`examples/owner-signature.yml`):** verifies `owner-sign` on every pull request head. Simplest option when you want to sign off on everything.
+   - **Path-based classifier (`examples/owner-signature-paths.yml`):** also copy [`examples/sensitive-paths`](examples/sensitive-paths) to `.github/sensitive-paths` and edit the globs for your repo (auth, migrations, infra, etc.). The workflow diffs `BASE_SHA...HEAD_SHA` with `--no-renames` (so renaming a sensitive file out of the way still triggers it), skips verification when no sensitive paths match, and fails closed if `.github/sensitive-paths` is missing or empty. The gate files themselves (`owner-sign`, `.github/owner-signers`, `.github/sensitive-paths`, `.github/workflows/*`) always require a signature.
+   - **LLM diff classifier (`examples/owner-signature-classifier.yml`):** catches sensitive changes that path rules miss (for example, a security or billing change inside regular app code). Add a `CLASSIFIER_API_KEY` repo secret; it calls any OpenAI-compatible Chat Completions endpoint (`CLASSIFIER_API_URL`, default OpenAI) with `CLASSIFIER_MODEL` (default `gpt-4.1-mini`). To keep it safe and cheap:
+     - If `HEAD` already has a valid owner signature, it passes immediately without calling the API.
+     - Protected gate files (`owner-sign`, `.github/owner-signers`, `.github/workflows/*`) always require a signature and can never be waived by the model.
+     - Oversized diffs (over 60 KB), API errors, missing keys, or unexpected responses all fail closed and require `owner-sign`.
+
+### 2. Test it and enforce branch protection
+
+1. Open a test PR from a branch in the repo (touching a sensitive file if using a classifier workflow) and confirm the `owner signature` check fails.
+2. Review the diff, run the `owner-sign` command printed in the check log, and confirm `owner signature` turns green.
+3. In GitHub branch protection or rulesets for the default branch:
    - Require the `owner signature` status check from GitHub Actions.
    - Require pull requests and up-to-date branches before merging.
    - Block direct pushes and ruleset bypasses.
    - Confirm the merge button actually blocks an unsigned PR before relying on it.
 
-### Option 2: Require a signature only on sensitive PRs
-
-`owner-sign` is just the signing and verification tool. It does not ship a classifier of its own; `examples/owner-signature.yml` checks every PR unconditionally.
-
-To let routine agent PRs merge without waiting on you, call `owner-sign --verify` from your own CI check after a path filter or classifier:
-
-- If your rules or classifier say the PR is low-risk (for example, docs or routine app code), exit `0` and skip verification.
-- If the PR touches sensitive paths (auth, CI workflows, infra, billing) or your classifier flags it as sensitive, run:
-
-  ```sh
-  bash owner-sign --verify "$REPO#$PR" "$HEAD_SHA" .github/owner-signers
-  ```
-
-Keep your classifier, policy config, `owner-sign`, and `.github/owner-signers` on the protected default branch so a PR can't weaken the rules that check it.
-
 ## Security model and limits
 
-- **Untrusted PR code is never checked out.** `examples/owner-signature.yml` runs on `pull_request_target`, checks out the default branch to read `owner-sign` and `.github/owner-signers`, and fetches the PR head only as Git data.
+- **Untrusted PR code is never checked out.** All example workflows run on `pull_request_target`, check out the default branch to read `owner-sign`, `.github/owner-signers`, and any policy files, and fetch the PR head only as Git data.
 - **No replay or silent edits.** `--verify` checks that the head commit has a single parent, an identical tree to that parent (zero file changes), the exact `Owner-approved: OWNER/REPO#PR` trailer, and a valid SSH signature from `.github/owner-signers` (with GPG and X.509 disabled).
-- **Same-repo branches on GitHub.com only.** Both the CLI and the example workflow reject fork PRs. To approve a fork contribution, move the reviewed change onto a branch in the target repository first.
-- **Branch protection boundary.** The example workflow assumes agents and automation can't push to the default branch, edit Actions workflows, or forge the `owner signature` check. For a stronger boundary, run verification from a required workflow in a separate repository or from an independent check publisher whose credentials automation can't use.
+- **Same-repo branches on GitHub.com only.** Both the CLI and the example workflows reject fork PRs. To approve a fork contribution, move the reviewed change onto a branch in the target repository first.
+- **Keep classifier policy on the default branch.** Treat any LLM classifier as a convenience filter, not a hard security boundary: an attacker-controlled diff is untrusted text. Pair it with deterministic path rules for critical files, and always fail closed on errors or large diffs.
+- **Branch protection boundary.** The example workflows assume agents and automation can't push to the default branch, edit Actions workflows, or forge the `owner signature` check. For a stronger boundary, run verification from a required workflow in a separate repository or from an independent check publisher whose credentials automation can't use.
 - **Revoking a key.** Removing a key from `.github/owner-signers` only affects future check runs. Re-run checks or supersede pending PRs signed by a revoked key before merging.
 
 ## Local verification and development

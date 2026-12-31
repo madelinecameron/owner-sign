@@ -1,0 +1,16 @@
+# Copy to .github/sensitive-paths on your protected default branch.
+# One glob pattern per line; blank lines and # comments are ignored.
+# Patterns starting with **/ match at the repo root or in any subdirectory.
+
+# Always protect the approval gate itself so a PR cannot weaken the check.
+owner-sign
+.github/owner-signers
+.github/sensitive-paths
+.github/workflows/*
+
+# Customize the paths below for your repository.
+**/auth/*
+**/migrations/*
+**/infra/*
+**/terraform/*
+**/Dockerfile*
