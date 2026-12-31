@@ -99,6 +99,18 @@ class Panel(OwnerSign):
         self.git("fetch", "-q", str(self.remote), "review")
         self.cli("--verify", REF, signed, str(self.signers))
 
+    def test_only_the_version_asked_about_is_shown(self):
+        path = "/?ref=" + quote(REF, safe="") + "&head="
+        status, body, _ = self.ask(path=path + self.reviewed[:8])
+        self.assertEqual(status, 200)
+        self.assertIn("Approve and sign", body)
+        other = "0" * 8 if self.reviewed[0] != "0" else "1" * 8
+        status, body, _ = self.ask(path=path + other)
+        self.assertEqual(status, 409)
+        self.assertIn('"moved": true', body)
+        self.assertNotIn("<form", body)
+        self.assertEqual(self.ask(path=path)[0], 404)
+
     def test_the_key_is_made_once_and_private(self):
         state = self.root / "state"
         state.mkdir()

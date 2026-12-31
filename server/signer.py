@@ -12,7 +12,8 @@ and the GitHub token stay with this service's user. A request is served only whe
   it. OWNER_SIGN_PARENT may embed the panel and nothing else.
 
 A signature covers the exact commit the panel showed: `owner-sign` refuses a
-branch that moved.
+branch that moved. A page that asks about one version adds &head=SHA, the start
+of its commit, and the panel shows no other version.
 
 The first start makes the signing key in STATE_DIRECTORY, so it never exists
 anywhere else. It approves nothing until its public half is on a repository's
@@ -40,6 +41,7 @@ from urllib.parse import parse_qs, urlsplit
 CLI = Path(__file__).resolve().parents[1] / "owner-sign"
 REF = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
+HEAD = re.compile(r"[0-9a-f]{7,40}")
 MOST_BODY = 4096
 MOST_PATCH = 60_000
 STYLE = """
@@ -185,12 +187,19 @@ def handler(signer):
             if not self.allowed():
                 self.send_error(403)
                 return
-            ref = parse_qs(url.query).get("ref", [""])[0]
-            if url.path != "/" or not REF.fullmatch(ref):
-                self.refuse(404, "Expected /?ref=OWNER/REPO%23PR.")
+            query = parse_qs(url.query, keep_blank_values=True)
+            ref = query.get("ref", [""])[0]
+            head = query.get("head", [None])[0]
+            if url.path != "/" or not REF.fullmatch(ref) or head is not None and not HEAD.fullmatch(head):
+                self.refuse(404, "Expected /?ref=OWNER/REPO%23PR, and &head=SHA for one version.")
                 return
             try:
-                self.page(200, show(ref, *signer.pull(ref)), ref=ref)
+                pull, files = signer.pull(ref)
+                if not pull["head"]["sha"].startswith(head or ""):
+                    self.refuse(409, "This pull request has a newer version than the one you were asked about.",
+                                ref=ref, moved=True)
+                    return
+                self.page(200, show(ref, pull, files), ref=ref)
             except (Refused, subprocess.TimeoutExpired) as e:
                 self.refuse(502, str(e), ref=ref)
 
@@ -213,7 +222,7 @@ def handler(signer):
                 self.refuse(409, str(e), ref=ref)
                 return
             print(f"signer: {ref} at {sha} signed as {signed}", file=sys.stderr)
-            self.page(200, f"<h1>Signed</h1><p>{html.escape(ref)} at {signed[:12]}</p>", ref=ref, signed=signed)
+            self.page(200, f"<h1>Signed</h1><p>{html.escape(ref)} at {signed[:12]}</p>", ref=ref, signed=signed, head=sha)
 
     return Handler
 
