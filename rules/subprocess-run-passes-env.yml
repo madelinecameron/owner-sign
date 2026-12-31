@@ -1,0 +1,15 @@
+id: subprocess-run-passes-env
+language: python
+severity: error
+files: ["tests/**"]
+message: Run commands in tests with env= set to the test's isolated environment (self.env), so the host's Git and gh config cannot leak in.
+rule:
+  pattern: subprocess.run($$$ARGS)
+  not:
+    has:
+      kind: argument_list
+      has:
+        kind: keyword_argument
+        has:
+          field: name
+          regex: ^env$

@@ -70,9 +70,10 @@ allowed-signers file:
 bash /path/to/owner-sign --verify 'OWNER/REPO#42' HEAD_SHA /path/to/allowed-signers
 ```
 
-To check a change to this repository, run `make verify`. It checks the script's
-syntax, runs the test suite, and writes a summary and per-step logs to
-`.verify/`.
+To check a change to this repository, run `make verify`. It checks the
+conventions in `docs/conventions.md`, checks the script's syntax, runs the
+test suite, and writes a summary and per-step logs to `.verify/`. The first
+run installs the pinned ast-grep and Qlty into `.tools/`.
 
 The test suite needs Python 3.11 or newer, Git, Bash, and OpenSSH. It generates
 disposable keys and uses a local Git remote.

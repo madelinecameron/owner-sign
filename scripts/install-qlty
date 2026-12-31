@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+version=0.682.1
+sha256=d4197573e10b85c9b470f06fa090cb20a23a90a420eecbc02a6860461ece72bd
+asset=qlty-x86_64-unknown-linux-gnu
+mkdir -p .tools
+tmp=$(mktemp -d .tools/qlty.XXXXXXXX)
+trap 'rm -rf "$tmp"' EXIT
+curl -fsSL --max-time 120 -o "$tmp/archive" "https://github.com/qltysh/qlty/releases/download/v$version/$asset.tar.xz"
+echo "$sha256  $tmp/archive" | sha256sum -c --status
+tar -xJOf "$tmp/archive" "$asset/qlty" > "$tmp/qlty"
+chmod 755 "$tmp/qlty"
+mv -fT "$tmp/qlty" .tools/qlty

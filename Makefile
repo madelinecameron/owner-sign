@@ -5,7 +5,9 @@
 VERIFY_DIR ?= .verify
 VERIFY_SUMMARY := $(VERIFY_DIR)/summary.md
 
-.PHONY: verify verify-full
+CONVENTIONS_UPSTREAM ?= origin/main
+
+.PHONY: verify verify-full conventions conventions-baseline
 
 # $(call verify_step,name,command): run command with its output in
 # .verify/<name>.log, add a summary row, and stop on failure.
@@ -31,14 +33,35 @@ define verify_fast
 	$(call verify_step,test,python3 -B -m unittest discover -s tests -v)
 endef
 
-## verify: shell syntax check and unit tests; writes .verify/summary.md
-verify:
+# Pinned ast-grep (requirements-conventions.txt) in .tools/venv/, reinstalled when the pin changes.
+conventions_deps = cmp -s requirements-conventions.txt .tools/venv/requirements-conventions.txt || \
+	{ python3 -m venv .tools/venv && .tools/venv/bin/pip install -q -r requirements-conventions.txt && \
+	cp requirements-conventions.txt .tools/venv/; }
+
+# ast-grep fails on findings not in .conventions-baseline; qlty smells only reports.
+conventions_run = $(conventions_deps) && \
+	printf '== ast-grep (rules/, baseline .conventions-baseline)\n' && \
+	.tools/venv/bin/ast-grep scan --json=compact | python3 scripts/conventions_baseline.py .conventions-baseline && \
+	printf '== qlty smells vs %s (report only)\n' '$(CONVENTIONS_UPSTREAM)' && \
+	{ { [ -x .tools/qlty ] || sh scripts/install-qlty; } && .tools/qlty smells --upstream $(CONVENTIONS_UPSTREAM) || \
+	printf 'qlty smells did not finish; it only reports, so the step goes on\n'; }
+
+## conventions: ast-grep rules against the baseline, then qlty smells; writes .verify/conventions.log
+conventions:
 	$(verify_reset)
+	$(call verify_step,conventions,$(conventions_run))
+
+## conventions-baseline: rewrite .conventions-baseline from the current ast-grep findings
+conventions-baseline:
+	$(conventions_deps)
+	.tools/venv/bin/ast-grep scan --json=compact | python3 scripts/conventions_baseline.py .conventions-baseline --write
+
+## verify: conventions, shell syntax check and unit tests; writes .verify/summary.md
+verify: conventions
 	$(verify_fast)
 	@echo "verify passed; summary in $(VERIFY_SUMMARY)"
 
 ## verify-full: everything verify runs (what CI runs)
-verify-full:
-	$(verify_reset)
+verify-full: conventions
 	$(verify_fast)
 	@echo "verify-full passed; summary in $(VERIFY_SUMMARY)"

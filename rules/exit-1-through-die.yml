@@ -1,0 +1,13 @@
+id: exit-1-through-die
+language: bash
+severity: error
+message: Report a failure with die 'message', which prints "owner-sign:" to stderr and exits 1.
+rule:
+  pattern: exit 1
+  not:
+    inside:
+      kind: function_definition
+      has:
+        field: name
+        regex: ^die$
+      stopBy: end
