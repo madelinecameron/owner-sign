@@ -25,8 +25,10 @@ The script has three modes (`usage()` in `owner-sign`):
 
 ### `owner-sign --init`
 
-Creates an ed25519 key with `ssh-keygen` if none exists, and prints its public
-key. The key path is `OWNER_SIGNING_KEY`, or
+If no file exists at the key path, creates an ed25519 key pair with
+`ssh-keygen`: the private key at the key path and the public key at
+`<path>.pub`. `ssh-keygen` asks for the passphrase. It then prints the public
+key's type and base64 fields (`owner-sign:46-54`). The key path is `OWNER_SIGNING_KEY`, or
 `${XDG_CONFIG_HOME:-$HOME/.config}/owner-signing/ed25519` when that is unset.
 
 ### `owner-sign OWNER/REPO#PR REVIEWED_SHA`
@@ -52,8 +54,11 @@ Passes when `HEAD_SHA`:
   `ALLOWED_SIGNERS` file (OpenSSH allowed-signers format), with
   `gpg.minTrustLevel=fully` and the GPG and X.509 programs disabled.
 
-It prints `OWNER/REPO#PR approved at HEAD_SHA` on success and exits non-zero
-with an `owner-sign: ...` message otherwise.
+It prints `OWNER/REPO#PR approved at HEAD_SHA` on success (`owner-sign:34`)
+and exits nonzero on failure. The message on failure comes from the script
+(`owner-sign: ...`, exit 1, `owner-sign:10-13`), from Git (for example a
+`HEAD_SHA` missing from the local repository, exit 128), or from usage (exit
+2) for a wrong argument count (`owner-sign:40`).
 
 ### Example CI workflow
 
@@ -95,8 +100,9 @@ tests.
   head from another repository.
 - Not for GitHub Enterprise Server: the script calls `gh` with
   `GH_HOST=github.com` and pushes to `https://github.com/...`.
-- Not a key manager: it creates one key file and leaves passphrase, agent and
-  storage choices to the owner.
+- Not a key manager: `--init` creates one key pair and leaves passphrase,
+  agent and storage choices to the owner (`owner-sign:46-54`, `README.md`,
+  "Install").
 - Not a branch-protection tool: the owner sets up the required check, rulesets
   and the `.github/owner-signers` file by hand (`README.md`, "Set up the
   check").
