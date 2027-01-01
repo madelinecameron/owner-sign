@@ -100,7 +100,7 @@ printf 'owner-pr-approval-v1\n%s\n%s\n%s\n%s\n' OWNER/REPO PR BASE HEAD_SHA |
   ssh-keygen -Y verify -f owner-signers -I owner-pr -n owner-pr-approval -s signature
 ```
 
-`ssh-keygen` does not check which page asked or whether the passkey verified you. Read both from the signature: in a `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` signature the flags byte must have bits 1 and 4, and the origin must be `OWNER_SIGN_ORIGIN`.
+`ssh-keygen` does not check which page asked or whether the passkey verified you. Read both from the signature: in a `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` signature the flags byte must have bits 1 and 4, and the origin must be `OWNER_SIGN_ORIGIN`. `ssh-keygen` also ignores text after the `END` line: refuse a signature that has any.
 
 The example workflows below check signed commits only.
 
