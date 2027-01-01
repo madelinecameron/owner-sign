@@ -76,7 +76,7 @@ Use the exact GitHub `OWNER/REPO` spelling.
 `server/` is an optional page that shows a pull request and signs it with one button, so you can approve from a dashboard you already use. It needs a Linux host on your [Tailscale](https://tailscale.com) network that no agent can log in to.
 
 - The page makes its own key on that host at the first start. The key never leaves it, and approves nothing until you add its public half to a repository's allowed-signers file. The installer prints that half.
-- The GitHub token needs Contents write and Pull requests read, and Workflows write to sign changes to workflow files.
+- It reaches GitHub as a GitHub App of yours, not as your account. Give the App Contents write, Workflows write and Pull requests read, no webhook, and install it on the repositories you sign for. Each token lasts an hour and covers one repository.
 - It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403. Every process on a machine without a tag counts as you, so give each machine that runs agents a tag.
 - Only the page itself, in its own window, can ask for a signature. Inside the dashboard that frames it (`OWNER_SIGN_PARENT`) it shows the change and a link to that window, and has no button.
 - It signs only a pull request into the default branch, and lists the files it cannot show in full.
