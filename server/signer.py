@@ -12,12 +12,9 @@ request is served only when
 - an approval is posted from this panel itself, in a window of its own or
   embedded in OWNER_SIGN_PARENT. A page can put a transparent frame under the
   owner's pointer, so the embedded button works only after the browser has
-  confirmed for a second that nothing covers, fades or shrinks the pull
-  request's name and the button (IntersectionObserver with trackVisibility). A
-  page can also swap two frames under the pointer, so the mouse must have moved
-  over this frame without a pause for a second. Any other press only names
-  the pull request and asks for a second press. A browser that cannot tell
-  what covers the frame gets a link to a window instead. A window that another page
+  confirmed for a second that nothing covers or fades the pull request's name
+  and the button (IntersectionObserver with trackVisibility). A browser that
+  cannot tell gets a link to a window instead. A window that another page
   opened has no button, as that page can change what it shows.
 
 An approval is an SSH signature in the namespace owner-pr-approval. It names
@@ -95,7 +92,7 @@ button,.button{display:inline-block;font:inherit;font-weight:560;color:#fff;back
 button:disabled{opacity:.5}
 .warn{border:1px solid #e3b341;background:#fff8e1;border-radius:6px;padding:10px 14px;margin:0 0 14px}
 .warn ul{margin:6px 0 0;padding-left:20px}
-form p{margin:8px 0 14px;min-height:3em}
+form p{margin:8px 0 14px}
 .add{color:#8fe0b0}.del{color:#ffb0a8}
 """
 TELL = """
@@ -117,36 +114,11 @@ if (form) {
   let timer, busy;
   const framed = parent !== self;
   const note = status.textContent;
-  let known = false, seen = false, pointer = null, asked = 0;
+  let seen = false;
   const arm = () => {
     clearTimeout(timer);
     button.disabled = true;
-    pointer = null;
-    asked = 0;
     if ((framed ? seen : document.hasFocus()) && !busy) timer = setTimeout(() => (button.disabled = false), 1000);
-  };
-  const fits = () => document.querySelector("#ask").getBoundingClientRect().width >= 240 && devicePixelRatio >= 1;
-  // Where the frame is on the screen. It drifts when the frame is moved or scaled.
-  const place = (e) => [e.screenX - e.clientX, e.screenY - e.clientY];
-  // A resting mouse gets no event when the frame is swapped away and back, so a pause starts the count again.
-  const still = (e) => pointer && e.timeStamp - pointer.last < 400 && place(e).every((value, i) => Math.abs(value - pointer.place[i]) <= 1);
-  const follow = (e) => {
-    if (e.pointerType !== "mouse") pointer = null;
-    else if (!still(e)) pointer = {place: place(e), since: e.timeStamp, from: [e.clientX, e.clientY], moved: false};
-    else if (Math.hypot(e.clientX - pointer.from[0], e.clientY - pointer.from[1]) > 8) pointer.moved = true;
-    if (pointer) pointer.last = e.timeStamp;
-  };
-  const meant = (e) => {
-    if (!fits()) {
-      arm();
-      return false;
-    }
-    if (e.detail && still(e) && pointer.moved && e.timeStamp - pointer.since > 1000) return true;
-    const waited = e.timeStamp - asked;
-    if (asked && waited > 1000 && waited < 10000) return true;
-    if (!asked || waited >= 10000) asked = e.timeStamp;
-    status.textContent = `This approves ${told.ref}. Press again to approve.`;
-    return false;
   };
   const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
   const text = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
@@ -174,32 +146,12 @@ if (form) {
   if (framed) {
     const watch = new IntersectionObserver((entries) => {
       const last = entries.at(-1);
-      const now = last.isVisible === true && last.intersectionRatio === 1 && fits();
-      if (known && now === seen) return;
-      known = true;
-      seen = now;
+      seen = last.isVisible === true && last.intersectionRatio === 1;
       if (!busy) status.textContent = seen ? note : "Scroll until this whole box is in view to approve.";
       arm();
     }, {threshold: 1, trackVisibility: true, delay: 100});
-    // The observer alone looks only every 100 ms, so a page could cover the name in between.
-    // Observing again makes it look at every frame. Frames that stop coming disarm the button.
-    const ask = document.querySelector("#ask");
-    let drawn = performance.now();
-    const look = () => {
-      const now = performance.now();
-      if (now - drawn > 100) arm();
-      drawn = now;
-      watch.unobserve(ask);
-      watch.observe(ask);
-      requestAnimationFrame(look);
-    };
-    if (watch.trackVisibility) look();
+    if (watch.trackVisibility) watch.observe(document.querySelector("#ask"));
     else form.hidden = true;
-    addEventListener("pointermove", follow);
-    document.documentElement.addEventListener("pointerleave", () => (pointer = null));
-    let width = innerWidth;
-    addEventListener("resize", () => width !== innerWidth && ((width = innerWidth), arm()));
-    button.addEventListener("click", (e) => meant(e) || e.preventDefault());
   } else {
     addEventListener("focus", arm);
     addEventListener("blur", arm);
