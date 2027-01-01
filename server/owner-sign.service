@@ -1,5 +1,5 @@
 [Unit]
-Description=owner-sign panel - signs a pull request for the owner
+Description=owner-sign panel - takes the owner's approval of a pull request
 After=network-online.target
 Wants=network-online.target
 
@@ -10,8 +10,6 @@ EnvironmentFile=/srv/owner-sign/app.env
 ExecStart=/usr/bin/python3 -I /srv/owner-sign/server/signer.py
 RuntimeDirectory=owner-sign
 RuntimeDirectoryMode=0700
-StateDirectory=owner-sign
-StateDirectoryMode=0700
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

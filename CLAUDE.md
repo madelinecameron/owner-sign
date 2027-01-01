@@ -10,10 +10,11 @@ an approval in CI. `README.md` covers how users install and run it.
 - `tests/test_owner_sign.py`: `unittest` suite. It stubs `gh` on `PATH`,
   generates throwaway SSH keys and points `https://github.com/example/project.git`
   at a local bare repository with `url.insteadOf`.
-- `server/signer.py`: an optional signing page behind `tailscale serve`. It runs
-  `owner-sign` and is the only place outside the CLI that uses the key.
+- `server/signer.py`: an optional page behind `tailscale serve` where the owner
+  approves with a passkey. It posts a signed comment and holds no signing key.
   `server/install.sh` installs it with `server/owner-sign.service`.
-- `tests/test_signer.py`: its suite, against the same local remote.
+- `tests/test_signer.py`: its suite, with a stubbed GitHub and a software
+  passkey.
 - `examples/owner-signature.yml`: the reference workflow that target
   repositories copy to run `owner-sign --verify`.
 - `.github/workflows/test.yml`: this repository's CI.
