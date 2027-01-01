@@ -14,8 +14,8 @@ request is served only when
   owner's pointer, so the embedded button works only after the browser has
   confirmed for a second that nothing covers, fades or shrinks the pull
   request's name and the button (IntersectionObserver with trackVisibility). A
-  page can also swap two frames under the pointer, so the mouse must have been
-  on this frame, in the same place, for a second. Any other press only names
+  page can also swap two frames under the pointer, so the mouse must have moved
+  over this frame without a pause for a second. Any other press only names
   the pull request and asks for a second press. A browser that cannot tell
   what covers the frame gets a link to a window instead. A window that another page
   opened has no button, as that page can change what it shows.
@@ -125,15 +125,22 @@ if (form) {
     asked = 0;
     if ((framed ? seen : document.hasFocus()) && !busy) timer = setTimeout(() => (button.disabled = false), 1000);
   };
+  const fits = () => document.querySelector("#ask").getBoundingClientRect().width >= 240 && devicePixelRatio >= 1;
   // Where the frame is on the screen. It drifts when the frame is moved or scaled.
   const place = (e) => [e.screenX - e.clientX, e.screenY - e.clientY];
-  const still = (e) => pointer && place(e).every((value, i) => Math.abs(value - pointer.place[i]) <= 1);
+  // A resting mouse gets no event when the frame is swapped away and back, so a pause starts the count again.
+  const still = (e) => pointer && e.timeStamp - pointer.last < 400 && place(e).every((value, i) => Math.abs(value - pointer.place[i]) <= 1);
   const follow = (e) => {
     if (e.pointerType !== "mouse") pointer = null;
     else if (!still(e)) pointer = {place: place(e), since: e.timeStamp, from: [e.clientX, e.clientY], moved: false};
     else if (Math.hypot(e.clientX - pointer.from[0], e.clientY - pointer.from[1]) > 8) pointer.moved = true;
+    if (pointer) pointer.last = e.timeStamp;
   };
   const meant = (e) => {
+    if (!fits()) {
+      arm();
+      return false;
+    }
     if (e.detail && still(e) && pointer.moved && e.timeStamp - pointer.since > 1000) return true;
     const waited = e.timeStamp - asked;
     if (asked && waited > 1000 && waited < 10000) return true;
@@ -167,7 +174,7 @@ if (form) {
   if (framed) {
     const watch = new IntersectionObserver((entries) => {
       const last = entries.at(-1);
-      seen = last.isVisible === true && last.intersectionRatio === 1 && last.boundingClientRect.width >= 240 && devicePixelRatio >= 1;
+      seen = last.isVisible === true && last.intersectionRatio === 1 && fits();
       if (!busy) status.textContent = seen ? note : "Scroll until this whole box is in view to approve.";
       arm();
     }, {threshold: 1, trackVisibility: true, delay: 100});
