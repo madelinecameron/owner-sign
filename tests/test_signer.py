@@ -172,12 +172,24 @@ class Panel(unittest.TestCase):
         self.assertIn(f"frame-ancestors {PARENT}", headers["Content-Security-Policy"])
         self.assertIsNone(headers["Access-Control-Allow-Origin"])
 
-    def test_the_framed_panel_cannot_sign(self):
-        for dest in ("iframe", None):
-            _, body, _ = self.ask(dest=dest)
-            self.assertNotIn("<form", body)
-            self.assertIn(f"head={HEAD}", body)
+    def test_the_framed_panel_can_sign(self):
+        _, body, headers = self.ask(dest="iframe", site="same-site")
+        self.assertIn('<form method="post" action="/sign"', body)
+        self.assertIn('target="_blank"', body)
+        self.assertLess(body.index('<section id="ask">'), body.index("<h1>"))
+        self.assertLess(body.index("</form>"), body.index("</section>"))
+        self.assertIn(f"frame-ancestors {PARENT}", headers["Content-Security-Policy"])
+        status, body, headers = self.post(dest="iframe")
+        self.assertEqual(status, 200)
+        self.assertIn(f'"head": "{HEAD}"', body)
+        self.assertIn(f"frame-ancestors {PARENT}", headers["Content-Security-Policy"])
+        self.assertEqual(len(self.comments), 1)
+
+    def test_only_a_frame_or_a_window_can_sign(self):
+        for dest in (None, "embed", "object", "empty"):
+            self.assertNotIn("<form", self.ask(dest=dest)[1])
             self.assertEqual(self.post(dest=dest)[0], 403)
+        self.assertEqual(self.ask("POST", "/passkey", "", dest="iframe")[0], 403)
         self.assertEqual(self.comments, [])
         _, body, headers = self.ask()
         self.assertIn("<form", body)

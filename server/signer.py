@@ -9,10 +9,13 @@ request is served only when
 - the peer of the socket is root, which is the local tailscaled;
 - Tailscale names OWNER_SIGN_LOGIN as the sender (a tagged machine, such as an
   agent's, has no login);
-- an approval is posted from this panel itself, in a window of its own.
-  OWNER_SIGN_PARENT may embed the panel, but the embedded one has no button: a
-  page can put a transparent frame under the owner's pointer. A window that
-  another page opened has none either, as that page can change what it shows.
+- an approval is posted from this panel itself, in a window of its own or
+  embedded in OWNER_SIGN_PARENT. A page can put a transparent frame under the
+  owner's pointer, so the embedded button works only after the browser has
+  confirmed for a second that nothing covers or fades the pull request's name
+  and the button (IntersectionObserver with trackVisibility). A browser that
+  cannot tell gets a link to a window instead. A window that another page
+  opened has no button, as that page can change what it shows.
 
 An approval is an SSH signature in the namespace owner-pr-approval. It names
 the repository, the pull request, the default branch and the exact commit the
@@ -108,10 +111,13 @@ if (form) {
   const status = form.querySelector("[role=status]");
   const rpId = location.hostname;
   let timer, busy;
+  const framed = parent !== self;
+  const note = status.textContent;
+  let seen = false;
   const arm = () => {
     clearTimeout(timer);
     button.disabled = true;
-    if (document.hasFocus() && !busy) timer = setTimeout(() => (button.disabled = false), 1000);
+    if ((framed ? seen : document.hasFocus()) && !busy) timer = setTimeout(() => (button.disabled = false), 1000);
   };
   const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
   const text = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
@@ -136,8 +142,19 @@ if (form) {
     form.elements.signature.value = text(response.signature);
     form.submit();
   };
-  addEventListener("focus", arm);
-  addEventListener("blur", arm);
+  if (framed) {
+    const watch = new IntersectionObserver((entries) => {
+      const last = entries.at(-1);
+      seen = last.isVisible === true && last.intersectionRatio === 1;
+      if (!busy) status.textContent = seen ? note : "Scroll until this whole box is in view to approve.";
+      arm();
+    }, {threshold: 1, trackVisibility: true, delay: 100});
+    if (watch.trackVisibility) watch.observe(document.querySelector("#ask"));
+    else form.hidden = true;
+  } else {
+    addEventListener("focus", arm);
+    addEventListener("blur", arm);
+  }
   arm();
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -417,12 +434,13 @@ def complete(file):
     return (marks.count("+"), marks.count("-")) == (file["additions"], file["deletions"])
 
 
-def show(ref, pull, files, action):
+def show(ref, pull, files, action, other=""):
     """The page for one version of a pull request. action is the form that
-    signs it, or the link to the page that has the form."""
+    signs it, or the link to the page that has the form. other is a second way
+    to approve."""
     missing = [plain(f["filename"]) for f in files if not complete(f)]
     out = [
-        f"<h1>{plain(pull['title'])}</h1>",
+        f"<section id=\"ask\"><h1>{plain(pull['title'])}</h1>",
         f"<p>{plain(ref)} by {plain(pull['user']['login'])} into {plain(pull['base']['ref'])}"
         f" · {pull['head']['sha'][:12]} · {len(files)} files, +{pull['additions']} −{pull['deletions']}</p>",
     ]
@@ -433,7 +451,7 @@ def show(ref, pull, files, action):
             + "</ul></div>"
         )
     out.append("<p>File modes and symbolic links are not marked here.</p>")
-    out.append(action)
+    out.append(f"{action}</section>{other}")
     for file in files:
         name = plain(file["filename"])
         if file.get("previous_filename"):
@@ -465,12 +483,13 @@ def sign_form(ref, pull):
     )
 
 
-def sign_link(ref, head):
+def window_link(ref, head, style, text):
     query = urlencode({"ref": ref, **({"head": head} if head else {})})
-    return (
-        f'<a class="button" href="/?{html.escape(query)}" target="_blank" rel="opener">'
-        "Review and approve</a><p>Opens the signer in its own window.</p>"
-    )
+    return f'<a class="{style}" href="/?{html.escape(query)}" target="_blank" rel="opener">{text}</a>'
+
+
+def sign_link(ref, head):
+    return f"{window_link(ref, head, 'button', 'Review and approve')}<p>Opens the signer in its own window.</p>"
 
 
 def peer_uid(connection):
@@ -488,11 +507,15 @@ def handler(signer):
             if peer_uid(self.connection) or self.headers.get_all("Tailscale-User-Login", []) != [signer.login]:
                 return False
             own = self.headers.get_all("Origin", []) == [signer.origin]
-            return self.command == "GET" or own and self.alone()
+            return self.command == "GET" or own and (self.alone() or self.framed() and self.path == "/sign")
 
         def alone(self):
             """Whether the browser shows this page in a window of its own."""
             return self.headers.get_all("Sec-Fetch-Dest", []) == ["document"]
+
+        def framed(self):
+            """Whether the browser shows this page in a frame, which only signer.parent may have."""
+            return self.headers.get_all("Sec-Fetch-Dest", []) == ["iframe"]
 
         def sent_from(self, *sites):
             """Whether the page that led here is one of these, as the browser tells it (Sec-Fetch-Site)."""
@@ -549,9 +572,15 @@ def handler(signer):
                     self.refuse(409, "This pull request has a newer version than the one you were asked about.",
                                 ref=ref, moved=True)
                     return
-                own = self.alone() and self.sent_from("none", "same-origin")
-                action = sign_form(ref, pull) if own else sign_link(ref, pull["head"]["sha"])
-                self.page(200, show(ref, pull, files, action), ref=ref)
+                head, other = pull["head"]["sha"], ""
+                if self.framed():
+                    action = sign_form(ref, pull)
+                    other = f"<p>{window_link(ref, head, '', 'Approve in a window instead')}</p>"
+                elif self.alone() and self.sent_from("none", "same-origin"):
+                    action = sign_form(ref, pull)
+                else:
+                    action = sign_link(ref, head)
+                self.page(200, show(ref, pull, files, action, other), ref=ref)
             except Refused as e:
                 self.refuse(502, str(e), ref=ref)
 
