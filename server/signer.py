@@ -11,7 +11,8 @@ request is served only when
   agent's, has no login);
 - an approval is posted from this panel itself, in a window of its own.
   OWNER_SIGN_PARENT may embed the panel, but the embedded one has no button: a
-  page can put a transparent frame under the owner's pointer.
+  page can put a transparent frame under the owner's pointer. A window that
+  another page opened has none either, as that page can change what it shows.
 
 An approval is an SSH signature in the namespace owner-pr-approval. It names
 the repository, the pull request, the default branch and the exact commit the
@@ -69,8 +70,11 @@ PRESENT, VERIFIED = 1, 4
 # Control, format (bidi, zero width), line and paragraph separators, and code
 # points without a meaning.
 HIDDEN = {"Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs"}
-# Letters and marks that show as nothing: Hangul fillers and variation selectors.
-BLANK = {0x115F, 0x1160, 0x3164, 0xFFA0, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+# Letters and marks that show as nothing, such as Hangul fillers and variation selectors.
+BLANK = {
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0x2800, 0x3164, 0xFFA0,
+    *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0),
+}
 STYLE = """
 :root{--ink:#181e27;--muted:#5a6575;--line:#dce0e4}
 *{box-sizing:border-box}
@@ -278,7 +282,10 @@ def checked(signers, passkey, namespace, message):
             key = re.search(rf"(?:^|\s){re.escape(KEY_TYPE.decode())}\s+([A-Za-z0-9+/=]+)", rest)
             if PRINCIPAL not in names.split(",") or not key:
                 continue
-            text = passkey.armored(key[1], namespace)
+            try:
+                text = passkey.armored(key[1], namespace)
+            except ValueError:  # a line with a broken key trusts nobody
+                continue
             signature.write_text(text + "\n")
             result = subprocess.run(
                 ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", PRINCIPAL, "-n", namespace, "-s", signature],
@@ -451,10 +458,10 @@ def sign_form(ref, pull):
     )
 
 
-def sign_link(ref, pull):
-    sha = pull["head"]["sha"]
+def sign_link(ref, head):
+    query = urlencode({"ref": ref, **({"head": head} if head else {})})
     return (
-        f'<a class="button" href="/?{html.escape(urlencode({"ref": ref, "head": sha}))}" target="_blank" rel="opener">'
+        f'<a class="button" href="/?{html.escape(query)}" target="_blank" rel="opener">'
         "Review and approve</a><p>Opens the signer in its own window.</p>"
     )
 
@@ -479,6 +486,10 @@ def handler(signer):
         def alone(self):
             """Whether the browser shows this page in a window of its own."""
             return self.headers.get_all("Sec-Fetch-Dest", []) == ["document"]
+
+        def sent_from(self, *sites):
+            """Whether the page that led here is one of these, as the browser tells it (Sec-Fetch-Site)."""
+            return self.headers.get("Sec-Fetch-Site") in sites
 
         def page(self, status, body, **told):
             nonce = secrets.token_urlsafe(16)
@@ -522,13 +533,17 @@ def handler(signer):
             if url.path != "/" or not REF.fullmatch(ref) or head is not None and not HEAD.fullmatch(head):
                 self.refuse(404, "Expected /?ref=OWNER/REPO%23PR, and &head=SHA for one version.")
                 return
+            if not self.sent_from("none", "same-origin", "same-site"):  # cost GitHub calls only for the owner's pages
+                self.page(200, f"<h1>{html.escape(ref)}</h1>{sign_link(ref, head)}", ref=ref)
+                return
             try:
                 pull, files = signer.read(ref)
                 if not pull["head"]["sha"].startswith(head or ""):
                     self.refuse(409, "This pull request has a newer version than the one you were asked about.",
                                 ref=ref, moved=True)
                     return
-                action = (sign_form if self.alone() else sign_link)(ref, pull)
+                own = self.alone() and self.sent_from("none", "same-origin")
+                action = sign_form(ref, pull) if own else sign_link(ref, pull["head"]["sha"])
                 self.page(200, show(ref, pull, files, action), ref=ref)
             except Refused as e:
                 self.refuse(502, str(e), ref=ref)

@@ -116,12 +116,14 @@ class Panel(unittest.TestCase):
             return {"html_url": "https://github.com/example/project/pull/7#issuecomment-1"}
         raise urllib.error.HTTPError(path, 404, "", {}, io.BytesIO())
 
-    def ask(self, method="GET", path=None, body=None, login=LOGIN, origin=PANEL, dest="document"):
+    def ask(self, method="GET", path=None, body=None, login=LOGIN, origin=PANEL, dest="document", site="same-origin"):
         connection = Unix(self.path)
         self.addCleanup(connection.close)
         headers = {"Tailscale-User-Login": login} if login else {}
         if dest:
             headers["Sec-Fetch-Dest"] = dest
+        if site:
+            headers["Sec-Fetch-Site"] = site
         if method == "POST" and origin:
             headers["Origin"] = origin
         # A refusal can arrive before the body is sent.
@@ -141,6 +143,25 @@ class Panel(unittest.TestCase):
         self.assertEqual(answer[0], status, answer[1])
         self.assertIn(reason, html.unescape(answer[1]))
         self.assertEqual(self.comments, [])
+
+    def test_a_window_another_page_opened_has_no_button(self):
+        self.assertIn("<form", self.ask(site="none")[1])
+        _, body, _ = self.ask(site="same-site")
+        self.assertNotIn("<form", body)
+        self.assertIn(f"head={HEAD}", body)
+
+    def test_another_site_costs_no_github_call(self):
+        for site in ("cross-site", None):
+            status, body, _ = self.ask(site=site)
+            self.assertEqual(status, 200)
+            self.assertNotIn("<form", body)
+            self.assertIn('target="_blank"', body)
+        self.app.token.assert_not_called()
+
+    def test_a_broken_trusted_line_is_passed_over(self):
+        broken = f"owner-pr {signer.KEY_TYPE.decode()} AAAAA\n"
+        self.trusted["example/project"] = broken + self.passkey.line() + "\n"
+        self.assertEqual(self.post()[0], 200)
 
     def test_the_panel_shows_the_change_escaped(self):
         status, body, headers = self.ask(dest="iframe")
