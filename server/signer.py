@@ -192,6 +192,13 @@ class App:
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
 
+    def excess(self):
+        """What the App may do beyond reading pull requests and commenting, in any place it is installed."""
+        allowed = {("metadata", "read"), *READ.items(), *WRITE.items()}
+        installed = self.ask("/app/installations?per_page=100", self.jwt())
+        return sorted({f"{name}: {level}" for one in installed for name, level in one["permissions"].items()
+                       if (name, level) not in allowed})
+
     def token(self, repo, permissions):
         """A token for repo alone, with these permissions."""
         jwt = self.jwt()
@@ -597,7 +604,8 @@ def main():
     app_key = runtime / "app.pem"
     app_key.write_text(os.environ["OWNER_SIGN_APP_KEY"].replace("\\n", "\n"))
     app = App(os.environ["OWNER_SIGN_APP_ID"], app_key)
-    app.jwt()  # a key that does not work stops the service here
+    if excess := app.excess():  # a key that does not work stops the service here too
+        sys.exit(f"signer: remove these permissions from the GitHub App first: {', '.join(excess)}")
     signer = Signer(os.environ, app)
     path = runtime / "sock"
     path.unlink(missing_ok=True)

@@ -396,6 +396,12 @@ class App(unittest.TestCase):
         self.assertEqual(mint.full_url, "https://api.github.com/app/installations/34/access_tokens")
         self.assertEqual(json.loads(mint.data), {"repositories": ["project"], "permissions": signer.READ})
 
+    def test_an_app_that_can_do_more_is_named(self):
+        for extra, want in (({}, []), ({"contents": "write", "workflows": "write"}, ["contents: write", "workflows: write"])):
+            installed = [{"permissions": {"metadata": "read", **signer.WRITE}}, {"permissions": {**signer.READ, **extra}}]
+            with mock.patch.object(self.app, "ask", return_value=installed):
+                self.assertEqual(self.app.excess(), want)
+
     def test_the_app_key_signs_the_request(self):
         text, _, signature = self.app.jwt().rpartition(".")
         head, claims = (json.loads(base64.urlsafe_b64decode(part + "==")) for part in text.split("."))
