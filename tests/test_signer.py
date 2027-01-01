@@ -294,6 +294,11 @@ class App(unittest.TestCase):
         signed.write_bytes(base64.urlsafe_b64decode(signature + "=="))
         self.openssl("dgst", "-sha256", "-verify", public, "-signature", signed, text=text.encode())
 
+    def test_a_broken_key_is_a_refusal(self):
+        self.key.write_text("not a key")
+        with self.assertRaisesRegex(signer.Refused, "cannot use its App key"):
+            self.app.token("example/project", signer.READ)
+
     def test_a_refusal_says_what_to_fix(self):
         for code, why in ((401, "App id and key"), (404, "not installed on example/project"), (422, "lacks a permission")):
             error = urllib.error.HTTPError("https://api.github.com", code, "", {}, io.BytesIO())

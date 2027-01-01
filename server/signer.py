@@ -28,8 +28,9 @@ repository, and only the one made for a signature can write.
 
 Settings: OWNER_SIGN_LOGIN, OWNER_SIGN_ORIGIN (this panel), OWNER_SIGN_PARENT
 (the embedding page), OWNER_SIGN_APP_ID, OWNER_SIGN_APP_KEY (the App's private
-key as PEM; its line breaks may be written as \\n), GIT_USER_NAME and
-GIT_USER_EMAIL. systemd sets RUNTIME_DIRECTORY and STATE_DIRECTORY.
+key as PEM, in double quotes; its line breaks may be written as \\n),
+GIT_USER_NAME and GIT_USER_EMAIL. systemd sets RUNTIME_DIRECTORY and
+STATE_DIRECTORY.
 """
 
 import base64
@@ -135,9 +136,12 @@ class App:
         now = int(time.time())
         claims = {"iat": now - 60, "exp": now + 540, "iss": self.app_id}
         text = ".".join(b64url(json.dumps(part).encode()) for part in ({"alg": "RS256", "typ": "JWT"}, claims))
-        signed = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", self.key], input=text.encode(), capture_output=True, check=True,
-        )
+        try:
+            signed = subprocess.run(
+                ["openssl", "dgst", "-sha256", "-sign", self.key], input=text.encode(), capture_output=True, check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            raise Refused("The signer cannot use its App key.") from None
         return f"{text}.{b64url(signed.stdout)}"
 
     def ask(self, path, jwt, body=None):
@@ -405,7 +409,9 @@ def main():
     runtime = Path(os.environ["RUNTIME_DIRECTORY"])
     app_key = runtime / "app.pem"
     app_key.write_text(os.environ["OWNER_SIGN_APP_KEY"].replace("\\n", "\n"))
-    signer = Signer(os.environ, key, App(os.environ["OWNER_SIGN_APP_ID"], app_key))
+    app = App(os.environ["OWNER_SIGN_APP_ID"], app_key)
+    app.jwt()  # a key that does not work stops the service here
+    signer = Signer(os.environ, key, app)
     path = runtime / "sock"
     path.unlink(missing_ok=True)
     with Server(str(path), handler(signer)) as server:
