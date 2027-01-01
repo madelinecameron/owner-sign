@@ -71,18 +71,38 @@ Here is what it does:
 
 Use the exact GitHub `OWNER/REPO` spelling.
 
-## Signing from a web page
+## Approving from a web page
 
-`server/` is an optional page that shows a pull request and signs it with one button, so you can approve from a dashboard you already use. It needs a Linux host on your [Tailscale](https://tailscale.com) network that no agent can log in to.
+`server/` is an optional page that shows a pull request and lets you approve it with a passkey, so you can approve from a dashboard you already use and from any device that has the passkey. It posts your signed approval as a comment. The branch does not change, so the reviews and checks on it still count.
 
-- The page makes its own key on that host at the first start. The key never leaves it, and approves nothing until you add its public half to a repository's allowed-signers file. The installer prints that half.
-- It reaches GitHub as a GitHub App of yours, not as your account. Give the App Contents write, Workflows write and Pull requests read, no webhook, and install it on the repositories you sign for. Each token lasts an hour and covers one repository.
+- The passkey stays in your password manager or device. The host holds no signing key.
+- An approval is an SSH signature over the repository, the pull request number, the default branch and the exact commit. It is worth nothing on another pull request or commit. To take one back, push a new commit or request changes: deleting the comment is not enough, because someone may have a copy.
+- The page reaches GitHub as a GitHub App of yours, not as your account. Give the App Contents read and Pull requests write, no webhook, and install it on the repositories you approve for. Each token lasts an hour and covers one repository.
 - It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403. Every process on a machine without a tag counts as you, so give each machine that runs agents a tag.
-- Only the page itself, in its own window, can ask for a signature. Inside the dashboard that frames it (`OWNER_SIGN_PARENT`) it shows the change and a link to that window, and has no button.
-- It signs only a pull request into the default branch, and lists the files it cannot show in full.
-- It signs the exact commit it showed, with the same checks as the command.
+- A browser lets every page on the same host name ask for the passkey, whatever its port. Your CI must check that the signature came from your page (below).
+- The button shows only in a window you opened from the page itself or from the address bar. Inside the dashboard that frames it (`OWNER_SIGN_PARENT`) it shows the change and a link to that window, and has no button.
+- It approves only a pull request into the default branch, and lists the files it cannot show in full.
 
-Anyone with root on that host, or who can change what is deployed there, can use the key. Protect this path the way you protect your allowed-signers file. The settings are listed at the top of `server/signer.py`; put them in `app.env` next to `owner-sign` in `/srv/owner-sign` and run `server/install.sh` as root.
+Someone who controls the host cannot approve without you, but can show you one pull request while you approve another. Deploy it to a host you trust.
+
+To set it up:
+
+1. Put the settings listed at the top of `server/signer.py` in `/srv/owner-sign/app.env` and run `server/install.sh` as root.
+2. Open `/passkey` on the page, make a passkey and try it.
+3. Add the line it prints to `.github/owner-signers` on the default branch.
+
+The passkey belongs to the page's host name. A page on another host name needs a new one.
+
+Your CI decides what an approval allows. It reads the comment, which is `Owner approval: HEAD_SHA`, an empty line and the signature in a `text` block, and checks it against the list on the default branch:
+
+```sh
+printf 'owner-pr-approval-v1\n%s\n%s\n%s\n%s\n' OWNER/REPO PR BASE HEAD_SHA |
+  ssh-keygen -Y verify -f owner-signers -I owner-pr -n owner-pr-approval -s signature
+```
+
+`ssh-keygen` does not check which page asked or whether the passkey verified you. Read both from the signature: in a `webauthn-sk-ecdsa-sha2-nistp256@openssh.com` signature the flags byte must have bits 1 and 4, and the origin must be `OWNER_SIGN_ORIGIN`. `ssh-keygen` also ignores text after the `END` line: refuse a signature that has any.
+
+The example workflows below check signed commits only.
 
 ## Setting up a repository
 

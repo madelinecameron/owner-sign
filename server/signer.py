@@ -1,50 +1,50 @@
 #!/usr/bin/env python3
-"""A signing panel for owner-sign, for a page the owner already uses.
+"""A signing panel for a page the owner already uses.
 
 It listens on a Unix socket behind `tailscale serve`, shows one pull request
-and runs `owner-sign` when the owner presses Approve and sign. The signing key
-and the GitHub App's key stay with this service's user. A request is served only when
+and, when the owner approves it with a passkey, posts the signed approval as a
+comment. The passkey stays with the owner: this host holds no signing key. A
+request is served only when
 
 - the peer of the socket is root, which is the local tailscaled;
 - Tailscale names OWNER_SIGN_LOGIN as the sender (a tagged machine, such as an
   agent's, has no login);
-- a signature is posted from this panel itself, in a window of its own.
+- an approval is posted from this panel itself, in a window of its own.
   OWNER_SIGN_PARENT may embed the panel, but the embedded one has no button: a
-  page can put a transparent frame under the owner's pointer.
+  page can put a transparent frame under the owner's pointer. A window that
+  another page opened has none either, as that page can change what it shows.
 
-Only a pull request into the default branch can be signed: a signature names
-the pull request, whose base can be changed later.
+An approval is an SSH signature in the namespace owner-pr-approval. It names
+the repository, the pull request, the default branch and the exact commit the
+panel showed. A page that asks about one version adds &head=SHA, the start of
+its commit, and the panel shows no other version.
 
-A signature covers the exact commit the panel showed: `owner-sign` refuses a
-branch that moved. A page that asks about one version adds &head=SHA, the start
-of its commit, and the panel shows no other version.
-
-The first start makes the signing key in STATE_DIRECTORY, so it never exists
-anywhere else. It approves nothing until its public half is on a repository's
-allowed-signers file.
+The trusted passkeys are the `owner-pr` lines of .github/owner-signers on the
+default branch of the repository, or of OWNER_SIGN_SIGNERS when it has no such
+file. /passkey makes a passkey, tries it and prints its line.
 
 It reaches GitHub as a GitHub App. Each token lasts an hour and covers one
-repository, and only the one made for a signature can write.
+repository, and only the one made for an approval can comment.
 
 Settings: OWNER_SIGN_LOGIN, OWNER_SIGN_ORIGIN (this panel), OWNER_SIGN_PARENT
-(the embedding page), OWNER_SIGN_APP_ID, OWNER_SIGN_APP_KEY (the App's private
-key as PEM, in double quotes; its line breaks may be written as \\n),
-GIT_USER_NAME and GIT_USER_EMAIL. systemd sets RUNTIME_DIRECTORY and
-STATE_DIRECTORY.
+(the embedding page), OWNER_SIGN_SIGNERS (OWNER/REPO), OWNER_SIGN_APP_ID,
+OWNER_SIGN_APP_KEY (the App's private key as PEM, in double quotes; its line
+breaks may be written as \\n). systemd sets RUNTIME_DIRECTORY.
 """
 
 import base64
+import hashlib
 import html
 import json
 import os
 import re
 import secrets
-import signal
 import socket
 import socketserver
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.error
@@ -53,21 +53,28 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-CLI = Path(__file__).resolve().parents[1] / "owner-sign"
 REF = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)")
 SHA = re.compile(r"[0-9a-f]{40}")
 HEAD = re.compile(r"[0-9a-f]{7,40}")
-MOST_BODY = 4096
+MOST_BODY = 8192
 MOST_PATCH = 60_000
-SECONDS = 60
 API = "https://api.github.com"
 READ = {"contents": "read", "pull_requests": "read"}
-WRITE = {"contents": "write", "pull_requests": "read", "workflows": "write"}
+WRITE = {"contents": "read", "pull_requests": "write"}
+SIGNERS = ".github/owner-signers"
+PRINCIPAL = "owner-pr"
+APPROVAL = "owner-pr-approval"
+TRIAL = "owner-sign-trial"
+KEY_TYPE = b"sk-ecdsa-sha2-nistp256@openssh.com"
+PRESENT, VERIFIED = 1, 4
 # Control, format (bidi, zero width), line and paragraph separators, and code
 # points without a meaning.
 HIDDEN = {"Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs"}
-# Letters and marks that show as nothing: Hangul fillers and variation selectors.
-BLANK = {0x115F, 0x1160, 0x3164, 0xFFA0, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
+# Letters and marks that show as nothing, such as Hangul fillers and variation selectors.
+BLANK = {
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0x2800, 0x3164, 0xFFA0,
+    *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0),
+}
 STYLE = """
 :root{--ink:#181e27;--muted:#5a6575;--line:#dce0e4}
 *{box-sizing:border-box}
@@ -98,20 +105,52 @@ if (told.signed && opener) {
 const form = document.querySelector("form");
 if (form) {
   const button = form.querySelector("button");
-  let timer;
+  const status = form.querySelector("[role=status]");
+  const rpId = location.hostname;
+  let timer, busy;
   const arm = () => {
     clearTimeout(timer);
     button.disabled = true;
-    if (document.hasFocus()) timer = setTimeout(() => (button.disabled = false), 1000);
+    if (document.hasFocus() && !busy) timer = setTimeout(() => (button.disabled = false), 1000);
+  };
+  const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+  const text = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
+  const create = async () => {
+    const made = await navigator.credentials.create({publicKey: {
+      rp: {id: rpId, name: "Owner sign"},
+      user: {id: crypto.getRandomValues(new Uint8Array(16)), name: form.dataset.login, displayName: "Pull request approvals"},
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      pubKeyCredParams: [{type: "public-key", alg: -7}],
+      authenticatorSelection: {residentKey: "required", userVerification: "required"},
+    }});
+    form.elements.key.value = text(made.response.getPublicKey());
+    button.textContent = "Try the passkey";
+    status.textContent = "Created. Now use it once, to check that it can sign.";
+  };
+  const sign = async () => {
+    const {response} = await navigator.credentials.get({publicKey: {
+      challenge: bytes(form.dataset.challenge), rpId, userVerification: "required",
+    }});
+    form.elements.authenticator.value = text(response.authenticatorData);
+    form.elements.client.value = text(response.clientDataJSON);
+    form.elements.signature.value = text(response.signature);
+    form.submit();
   };
   addEventListener("focus", arm);
   addEventListener("blur", arm);
   arm();
-  form.addEventListener("submit", () => {
-    removeEventListener("focus", arm);
-    removeEventListener("blur", arm);
-    button.textContent = "Signing\\u2026";
-    setTimeout(() => (button.disabled = true));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (busy) return;
+    busy = button.disabled = true;
+    status.textContent = "Waiting for your passkey\\u2026";
+    try {
+      await (form.elements.key && !form.elements.key.value ? create() : sign());
+    } catch (error) {
+      status.textContent = "The passkey was not used: " + error.message;
+    }
+    busy = false;
+    arm();
   });
 }
 """
@@ -144,11 +183,11 @@ class App:
             raise Refused("The signer cannot use its App key.") from None
         return f"{text}.{b64url(signed.stdout)}"
 
-    def ask(self, path, jwt, body=None):
+    def ask(self, path, bearer, body=None):
         request = urllib.request.Request(
             API + path,
             data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {jwt}", "Accept": "application/vnd.github+json"},
+            headers={"Authorization": f"Bearer {bearer}", "Accept": "application/vnd.github+json"},
         )
         with urllib.request.urlopen(request, timeout=30) as response:
             return json.load(response)
@@ -171,59 +210,171 @@ class App:
             raise Refused("GitHub did not answer.") from None
 
 
+def string(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def unpad(data):
+    """An ASN.1 INTEGER's bytes as an SSH mpint."""
+    data = data.lstrip(b"\0")
+    return string(b"\0" + data if data[:1] >= b"\x80" else data)
+
+
+def ecdsa(der):
+    """An ASN.1 ECDSA signature as SSH writes it."""
+    try:
+        r_end = 4 + der[3]
+        r, s = der[4:r_end], der[r_end + 2 :]
+        if der[0] != 0x30 or der[1] != len(der) - 2 or der[2] != 2 or der[r_end] != 2 or der[r_end + 1] != len(s):
+            raise ValueError
+    except (IndexError, ValueError):
+        raise Refused("The passkey gave a signature of another kind.") from None
+    return unpad(r) + unpad(s)
+
+
+def approval(repo, number, base, sha):
+    return f"owner-pr-approval-v1\n{repo}\n{number}\n{base}\n{sha}\n".encode()
+
+
+def challenge(namespace, message):
+    """What a passkey signs: the same bytes `ssh-keygen -Y sign` does."""
+    return b"SSHSIG" + b"".join(string(part) for part in (namespace.encode(), b"", b"sha512", hashlib.sha512(message).digest()))
+
+
+class Passkey:
+    """One use of a passkey, as a browser returned it."""
+
+    def __init__(self, form, origin):
+        self.origin = origin
+        try:
+            self.authenticator, self.client, self.signature = (
+                base64.b64decode(form[name], validate=True) for name in ("authenticator", "client", "signature")
+            )
+            flags, counter = self.authenticator[32], self.authenticator[33:37]
+        except (KeyError, IndexError, ValueError):
+            raise Refused("The browser sent no passkey signature.") from None
+        if flags & (PRESENT | VERIFIED) != PRESENT | VERIFIED:
+            raise Refused("The passkey did not check that it was you.")
+        self.used = bytes([flags]) + counter
+
+    def armored(self, key, namespace):
+        """An SSH signature by key, the base64 half of its allowed-signers line."""
+        extensions = self.authenticator[37:]
+        signature = (
+            string(b"webauthn-sk-ecdsa-sha2-nistp256@openssh.com") + string(ecdsa(self.signature)) + self.used
+            + string(self.origin.encode()) + string(self.client) + string(extensions)
+        )
+        blob = b"SSHSIG" + struct.pack(">I", 1) + b"".join(
+            string(part) for part in (base64.b64decode(key), namespace.encode(), b"", b"sha512", signature)
+        )
+        text = base64.b64encode(blob).decode()
+        lines = [text[i : i + 70] for i in range(0, len(text), 70)]
+        return "\n".join(["-----BEGIN SSH SIGNATURE-----", *lines, "-----END SSH SIGNATURE-----"])
+
+
+def checked(signers, passkey, namespace, message):
+    """The SSH signature of message by the passkey in signers that made it, or None."""
+    with tempfile.TemporaryDirectory() as tmp:
+        allowed, signature = Path(tmp, "signers"), Path(tmp, "signature")
+        allowed.write_text(signers)
+        for line in signers.splitlines():
+            names, _, rest = line.partition(" ")
+            key = re.search(rf"(?:^|\s){re.escape(KEY_TYPE.decode())}\s+([A-Za-z0-9+/=]+)", rest)
+            if PRINCIPAL not in names.split(",") or not key:
+                continue
+            try:
+                text = passkey.armored(key[1], namespace)
+            except ValueError:  # a line with a broken key trusts nobody
+                continue
+            signature.write_text(text + "\n")
+            result = subprocess.run(
+                ["ssh-keygen", "-Y", "verify", "-f", allowed, "-I", PRINCIPAL, "-n", namespace, "-s", signature],
+                input=message, capture_output=True, timeout=10,
+            )
+            if result.returncode == 0:
+                return text
+    return None
+
+
+def signer_line(spki, host, namespace):
+    """The allowed-signers line of a P-256 passkey made for host."""
+    try:
+        raw = base64.b64decode(spki, validate=True)
+    except ValueError:
+        raw = b""
+    if len(raw) != 91 or raw[26] != 4:
+        raise Refused("This passkey is not a P-256 key. Use another password manager or device.")
+    key = b"".join(string(part) for part in (KEY_TYPE, b"nistp256", raw[26:], host.encode()))
+    return f'{PRINCIPAL} namespaces="{namespace}" {KEY_TYPE.decode()} {base64.b64encode(key).decode()}'
+
+
 class Signer:
-    def __init__(self, env, key, app):
+    def __init__(self, env, app):
         self.app = app
         self.login = env["OWNER_SIGN_LOGIN"]
         self.origin = env["OWNER_SIGN_ORIGIN"]
         self.parent = env["OWNER_SIGN_PARENT"]
-        name, email = env["GIT_USER_NAME"], env["GIT_USER_EMAIL"]
-        self.env = {
-            "PATH": env["PATH"],
-            "HOME": str(Path(key).parent),
-            "OWNER_SIGNING_KEY": str(key),
-            "GIT_AUTHOR_NAME": name,
-            "GIT_AUTHOR_EMAIL": email,
-            "GIT_COMMITTER_NAME": name,
-            "GIT_COMMITTER_EMAIL": email,
-        }
+        self.fallback = env["OWNER_SIGN_SIGNERS"]
 
-    def run(self, *args, token):
-        process = subprocess.Popen(
-            args, env={**self.env, "GH_TOKEN": token}, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+    def api(self, path, token, body=None):
         try:
-            out, err = process.communicate(timeout=SECONDS)
-        except subprocess.TimeoutExpired:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.communicate()
-            raise Refused("GitHub took too long. Check the pull request before you try again.") from None
-        if process.returncode:
-            raise Refused((err.strip().splitlines() or ["no reason given"])[-1])
-        return out
+            return self.app.ask(path, token, body)
+        except urllib.error.HTTPError as e:
+            raise Refused(f"GitHub refused: HTTP {e.code}.") from None
+        except OSError:
+            raise Refused("GitHub did not answer. Check the pull request before you try again.") from None
 
-    def api(self, path, token):
-        return json.loads(self.run("gh", "api", "--hostname", "github.com", path, token=token))
-
-    def pull(self, ref):
+    def pull(self, ref, token):
         repo, number = REF.fullmatch(ref).groups()
-        token = self.app.token(repo, READ)
-        pull = self.api(f"repos/{repo}/pulls/{number}", token)
+        pull = self.api(f"/repos/{repo}/pulls/{number}", token)
         if pull["state"] != "open":
             raise Refused("This pull request is not open.")
         if pull["base"]["ref"] != pull["base"]["repo"]["default_branch"]:
             raise Refused("This pull request does not go into the default branch.")
+        return pull
+
+    def read(self, ref):
+        repo = ref.split("#")[0]
+        token = self.app.token(repo, READ)
+        pull = self.pull(ref, token)
         # Read by commit, so a push between the two reads cannot swap the files.
         base, head = pull["base"]["sha"], pull["head"]["sha"]
-        files = self.api(f"repos/{repo}/compare/{base}...{head}", token).get("files", [])
+        files = self.api(f"/repos/{repo}/compare/{base}...{head}", token).get("files", [])
         if len(files) != pull["changed_files"]:
             raise Refused("GitHub did not list every changed file. Read it on GitHub.")
         return pull, files
 
-    def sign(self, ref, sha):
-        token = self.app.token(ref.split("#")[0], WRITE)
-        return self.run(str(CLI), ref, sha, token=token).split()[-1]
+    def signers(self, repo, token):
+        """The allowed-signers file for repo, from a default branch."""
+        for name in dict.fromkeys((repo, self.fallback)):
+            access = token if name == repo else self.app.token(name, READ)
+            try:
+                found = self.app.ask(f"/repos/{name}/contents/{SIGNERS}", access)
+                return base64.b64decode(found["content"]).decode()
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise Refused(f"GitHub refused: HTTP {e.code}.") from None
+            except OSError:
+                raise Refused("GitHub did not answer.") from None
+        raise Refused(f"{self.fallback} has no {SIGNERS}.")
+
+    def approve(self, ref, sha, passkey):
+        """Post the owner's approval of sha. Returns the address of the comment."""
+        repo, number = REF.fullmatch(ref).groups()
+        token = self.app.token(repo, WRITE)
+        pull = self.pull(ref, token)
+        if pull["head"]["sha"] != sha:
+            raise Refused("This pull request moved. Review its new version.")
+        text = checked(self.signers(repo, token), passkey, APPROVAL, message_for(pull))
+        if not text:
+            raise Refused("This passkey is not on the repository's list of trusted keys, or it signed something else.")
+        body = f"Owner approval: {sha}\n\n```text\n{text}\n```"
+        return self.api(f"/repos/{repo}/issues/{number}/comments", token, {"body": body})["html_url"]
+
+
+def message_for(pull):
+    base = pull["base"]
+    return approval(base["repo"]["full_name"], pull["number"], base["ref"], pull["head"]["sha"])
 
 
 def plain(text):
@@ -270,7 +421,7 @@ def show(ref, pull, files, action):
     ]
     if missing:
         out.append(
-            '<div class="warn"><b>Not fully shown here. Read on GitHub before you sign:</b><ul>'
+            '<div class="warn"><b>Not fully shown here. Read on GitHub before you approve:</b><ul>'
             + "".join(f"<li>{name}</li>" for name in missing)
             + "</ul></div>"
         )
@@ -288,19 +439,35 @@ def show(ref, pull, files, action):
     return "".join(out)
 
 
-def sign_form(ref, sha):
+def passkey_form(action, signed, button, note, fields, **data):
+    names = {**fields, "authenticator": "", "client": "", "signature": ""}
+    data["challenge"] = base64.b64encode(signed).decode()
     return (
-        f'<form method="post" action="/sign"><input type="hidden" name="ref" value="{html.escape(ref)}">'
-        f'<input type="hidden" name="sha" value="{sha}"><button disabled>Approve and sign</button>'
-        "<p>Signs exactly this version. A later push needs a new signature.</p></form>"
+        f'<form method="post" action="{action}"'
+        + "".join(f' data-{name}="{html.escape(value)}"' for name, value in data.items())
+        + ">"
+        + "".join(f'<input type="hidden" name="{name}" value="{html.escape(value)}">' for name, value in names.items())
+        + f'<button disabled>{button}</button><p role="status">{note}</p></form>'
     )
 
 
-def sign_link(ref, sha):
-    return (
-        f'<a class="button" href="/?{html.escape(urlencode({"ref": ref, "head": sha}))}" target="_blank" rel="opener">'
-        "Review and sign</a><p>Opens the signer in its own window.</p>"
+def sign_form(ref, pull):
+    return passkey_form(
+        "/sign", challenge(APPROVAL, message_for(pull)), "Approve with passkey",
+        "Approves exactly this version. A later push needs a new approval.", {"ref": ref, "sha": pull["head"]["sha"]},
     )
+
+
+def sign_link(ref, head):
+    query = urlencode({"ref": ref, **({"head": head} if head else {})})
+    return (
+        f'<a class="button" href="/?{html.escape(query)}" target="_blank" rel="opener">'
+        "Review and approve</a><p>Opens the signer in its own window.</p>"
+    )
+
+
+def peer_uid(connection):
+    return struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
 
 
 def handler(signer):
@@ -311,9 +478,7 @@ def handler(signer):
             return "tailscale-serve"
 
         def allowed(self):
-            peer = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-            _, uid, _ = struct.unpack("3i", peer)
-            if uid or self.headers.get_all("Tailscale-User-Login", []) != [signer.login]:
+            if peer_uid(self.connection) or self.headers.get_all("Tailscale-User-Login", []) != [signer.login]:
                 return False
             own = self.headers.get_all("Origin", []) == [signer.origin]
             return self.command == "GET" or own and self.alone()
@@ -321,6 +486,10 @@ def handler(signer):
         def alone(self):
             """Whether the browser shows this page in a window of its own."""
             return self.headers.get_all("Sec-Fetch-Dest", []) == ["document"]
+
+        def sent_from(self, *sites):
+            """Whether the page that led here is one of these, as the browser tells it (Sec-Fetch-Site)."""
+            return self.headers.get("Sec-Fetch-Site") in sites
 
         def page(self, status, body, **told):
             nonce = secrets.token_urlsafe(16)
@@ -344,7 +513,7 @@ def handler(signer):
             self.wfile.write(data)
 
         def refuse(self, status, reason, **told):
-            self.page(status, f"<h1>Not signed</h1><p>{plain(reason)}</p>", refused=True, **told)
+            self.page(status, f"<h1>Not approved</h1><p>{plain(reason)}</p>", refused=True, **told)
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -352,18 +521,29 @@ def handler(signer):
                 self.send_error(403)
                 return
             query = parse_qs(url.query, keep_blank_values=True)
+            if url.path == "/passkey" and self.alone():
+                self.page(200, "<h1>Make a passkey for approvals</h1>" + passkey_form(
+                    "/passkey", challenge(TRIAL, b""), "Create a passkey",
+                    "It trusts nothing yet. You add its line to a repository's list of trusted keys afterwards.",
+                    {"key": ""}, login=signer.login,
+                ))
+                return
             ref = query.get("ref", [""])[0]
             head = query.get("head", [None])[0]
             if url.path != "/" or not REF.fullmatch(ref) or head is not None and not HEAD.fullmatch(head):
                 self.refuse(404, "Expected /?ref=OWNER/REPO%23PR, and &head=SHA for one version.")
                 return
+            if not self.sent_from("none", "same-origin", "same-site"):  # cost GitHub calls only for the owner's pages
+                self.page(200, f"<h1>{html.escape(ref)}</h1>{sign_link(ref, head)}", ref=ref)
+                return
             try:
-                pull, files = signer.pull(ref)
+                pull, files = signer.read(ref)
                 if not pull["head"]["sha"].startswith(head or ""):
                     self.refuse(409, "This pull request has a newer version than the one you were asked about.",
                                 ref=ref, moved=True)
                     return
-                action = (sign_form if self.alone() else sign_link)(ref, pull["head"]["sha"])
+                own = self.alone() and self.sent_from("none", "same-origin")
+                action = sign_form(ref, pull) if own else sign_link(ref, pull["head"]["sha"])
                 self.page(200, show(ref, pull, files, action), ref=ref)
             except Refused as e:
                 self.refuse(502, str(e), ref=ref)
@@ -375,19 +555,34 @@ def handler(signer):
                 self.send_error(403)
                 return
             body = self.rfile.read(size)
-            form = parse_qs(body.decode(errors="replace"))
-            ref, sha = (form.get(k, [""])[0] for k in ("ref", "sha"))
+            form = {name: values[0] for name, values in parse_qs(body.decode(errors="replace")).items()}
+            if self.path == "/passkey":
+                self.enrol(form)
+                return
+            ref, sha = form.get("ref", ""), form.get("sha", "")
             if self.path != "/sign" or not REF.fullmatch(ref) or not SHA.fullmatch(sha):
                 self.refuse(400, "Expected a pull request and a full commit SHA.")
                 return
             try:
-                signed = signer.sign(ref, sha)
+                comment = signer.approve(ref, sha, Passkey(form, signer.origin))
             except Refused as e:
-                print(f"signer: {ref} at {sha} not signed: {e}", file=sys.stderr)
+                print(f"signer: {ref} at {sha} not approved: {e}", file=sys.stderr)
                 self.refuse(409, str(e), ref=ref)
                 return
-            print(f"signer: {ref} at {sha} signed as {signed}", file=sys.stderr)
-            self.page(200, f"<h1>Signed</h1><p>{html.escape(ref)} at {signed[:12]}</p>", ref=ref, signed=signed, head=sha)
+            print(f"signer: {ref} at {sha} approved in {comment}", file=sys.stderr)
+            self.page(200, f"<h1>Approved</h1><p>{html.escape(ref)} at {sha[:12]}</p>", ref=ref, signed=comment, head=sha)
+
+        def enrol(self, form):
+            host = urlsplit(signer.origin).hostname
+            try:
+                trial = signer_line(form.get("key", ""), host, TRIAL)
+                if not checked(trial, Passkey(form, signer.origin), TRIAL, b""):
+                    raise Refused("The passkey's signature could not be checked. Try another password manager or device.")
+            except Refused as e:
+                self.refuse(409, str(e))
+                return
+            line = signer_line(form["key"], host, APPROVAL)
+            self.page(200, f"<h1>The passkey works</h1><p>Its line for {SIGNERS}:</p><pre>{html.escape(line)}</pre>")
 
     return Handler
 
@@ -396,22 +591,14 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
 
-def signing_key(state):
-    key = Path(state) / "ed25519"
-    if not key.exists():
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "owner-sign panel", "-f", key], check=True)
-    return key
-
-
 def main():
     os.umask(0o077)
-    key = signing_key(os.environ["STATE_DIRECTORY"])
     runtime = Path(os.environ["RUNTIME_DIRECTORY"])
     app_key = runtime / "app.pem"
     app_key.write_text(os.environ["OWNER_SIGN_APP_KEY"].replace("\\n", "\n"))
     app = App(os.environ["OWNER_SIGN_APP_ID"], app_key)
     app.jwt()  # a key that does not work stops the service here
-    signer = Signer(os.environ, key, app)
+    signer = Signer(os.environ, app)
     path = runtime / "sock"
     path.unlink(missing_ok=True)
     with Server(str(path), handler(signer)) as server:
