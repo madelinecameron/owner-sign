@@ -81,7 +81,8 @@ Use the exact GitHub `OWNER/REPO` spelling.
 - It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403. Every process on a machine without a tag counts as you, so give each machine that runs agents a tag.
 - A browser lets every page on the same host name ask for the passkey, whatever its port. Your CI must check that the signature came from your page (below).
 - The button shows in a window you opened from the page itself or from the address bar, and inside the dashboard that frames it (`OWNER_SIGN_PARENT`). The dashboard's frame needs `allow="publickey-credentials-get ORIGIN"` with the page's origin.
-- Inside the dashboard the button works only while the browser confirms that nothing covers or fades the pull request's name and the button. Chrome and Edge can confirm this. Other browsers show a link that opens the page in its own window.
+- Inside the dashboard the button works only while the browser confirms that nothing covers, fades or shrinks the pull request's name, commit and the button, and only after your mouse has been on the page for a second. A keyboard, a touch or a mouse that did not move has to press twice: the first press names the pull request. Chrome and Edge can confirm what is visible. Other browsers show a link that opens the page in its own window.
+- The file list and the diffs inside the dashboard are not protected: a dashboard that someone took over can cover them, or swap pages between two touches. Use the window when you do not trust the dashboard.
 - It approves only a pull request into the default branch, and lists the files it cannot show in full.
 
 Someone who controls the host cannot approve without you, but can show you one pull request while you approve another. Deploy it to a host you trust.

@@ -12,9 +12,12 @@ request is served only when
 - an approval is posted from this panel itself, in a window of its own or
   embedded in OWNER_SIGN_PARENT. A page can put a transparent frame under the
   owner's pointer, so the embedded button works only after the browser has
-  confirmed for a second that nothing covers or fades the pull request's name
-  and the button (IntersectionObserver with trackVisibility). A browser that
-  cannot tell gets a link to a window instead. A window that another page
+  confirmed for a second that nothing covers, fades or shrinks the pull
+  request's name and the button (IntersectionObserver with trackVisibility). A
+  page can also swap two frames under the pointer, so the mouse must have been
+  on this frame, in the same place, for a second. Any other press only names
+  the pull request and asks for a second press. A browser that cannot tell
+  what covers the frame gets a link to a window instead. A window that another page
   opened has no button, as that page can change what it shows.
 
 An approval is an SSH signature in the namespace owner-pr-approval. It names
@@ -61,6 +64,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 HEAD = re.compile(r"[0-9a-f]{7,40}")
 MOST_BODY = 8192
 MOST_PATCH = 60_000
+MOST_NAMED = 3  # the whole warning has to fit on a screen
 API = "https://api.github.com"
 READ = {"contents": "read", "pull_requests": "read"}
 WRITE = {"contents": "read", "pull_requests": "write"}
@@ -91,7 +95,7 @@ button,.button{display:inline-block;font:inherit;font-weight:560;color:#fff;back
 button:disabled{opacity:.5}
 .warn{border:1px solid #e3b341;background:#fff8e1;border-radius:6px;padding:10px 14px;margin:0 0 14px}
 .warn ul{margin:6px 0 0;padding-left:20px}
-form p{margin:8px 0 14px}
+form p{margin:8px 0 14px;min-height:3em}
 .add{color:#8fe0b0}.del{color:#ffb0a8}
 """
 TELL = """
@@ -113,11 +117,29 @@ if (form) {
   let timer, busy;
   const framed = parent !== self;
   const note = status.textContent;
-  let seen = false;
+  let seen = false, pointer = null, asked = 0;
   const arm = () => {
     clearTimeout(timer);
     button.disabled = true;
+    pointer = null;
+    asked = 0;
     if ((framed ? seen : document.hasFocus()) && !busy) timer = setTimeout(() => (button.disabled = false), 1000);
+  };
+  // Where the frame is on the screen. It drifts when the frame is moved or scaled.
+  const place = (e) => [e.screenX - e.clientX, e.screenY - e.clientY];
+  const still = (e) => pointer && place(e).every((value, i) => Math.abs(value - pointer.place[i]) <= 1);
+  const follow = (e) => {
+    if (e.pointerType !== "mouse") pointer = null;
+    else if (!still(e)) pointer = {place: place(e), since: e.timeStamp, from: [e.clientX, e.clientY], moved: false};
+    else if (Math.hypot(e.clientX - pointer.from[0], e.clientY - pointer.from[1]) > 8) pointer.moved = true;
+  };
+  const meant = (e) => {
+    if (e.detail && still(e) && pointer.moved && e.timeStamp - pointer.since > 1000) return true;
+    const waited = e.timeStamp - asked;
+    if (asked && waited > 1000 && waited < 10000) return true;
+    if (!asked || waited >= 10000) asked = e.timeStamp;
+    status.textContent = `This approves ${told.ref}. Press again to approve.`;
+    return false;
   };
   const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
   const text = (buffer) => btoa(String.fromCharCode(...new Uint8Array(buffer)));
@@ -145,12 +167,17 @@ if (form) {
   if (framed) {
     const watch = new IntersectionObserver((entries) => {
       const last = entries.at(-1);
-      seen = last.isVisible === true && last.intersectionRatio === 1;
+      seen = last.isVisible === true && last.intersectionRatio === 1 && last.boundingClientRect.width >= 240 && devicePixelRatio >= 1;
       if (!busy) status.textContent = seen ? note : "Scroll until this whole box is in view to approve.";
       arm();
     }, {threshold: 1, trackVisibility: true, delay: 100});
     if (watch.trackVisibility) watch.observe(document.querySelector("#ask"));
     else form.hidden = true;
+    addEventListener("pointermove", follow);
+    document.documentElement.addEventListener("pointerleave", () => (pointer = null));
+    let width = innerWidth;
+    addEventListener("resize", () => width !== innerWidth && ((width = innerWidth), arm()));
+    button.addEventListener("click", (e) => meant(e) || e.preventDefault());
   } else {
     addEventListener("focus", arm);
     addEventListener("blur", arm);
@@ -162,7 +189,8 @@ if (form) {
     busy = button.disabled = true;
     status.textContent = "Waiting for your passkey\\u2026";
     try {
-      await (form.elements.key && !form.elements.key.value ? create() : sign());
+      if (form.elements.key && !form.elements.key.value) await create();
+      else return await sign();
     } catch (error) {
       status.textContent = "The passkey was not used: " + error.message;
     }
@@ -447,7 +475,8 @@ def show(ref, pull, files, action, other=""):
     if missing:
         out.append(
             '<div class="warn"><b>Not fully shown here. Read on GitHub before you approve:</b><ul>'
-            + "".join(f"<li>{name}</li>" for name in missing)
+            + "".join(f"<li>{name}</li>" for name in missing[:MOST_NAMED])
+            + (f"<li>and {len(missing) - MOST_NAMED} more, named below</li>" if len(missing) > MOST_NAMED else "")
             + "</ul></div>"
         )
     out.append("<p>File modes and symbolic links are not marked here.</p>")

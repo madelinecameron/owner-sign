@@ -215,6 +215,11 @@ class Panel(unittest.TestCase):
         body = self.ask()[1]
         self.assertLess(body.index("<li>logo.png</li>"), body.index("<form"))
         self.assertNotIn("<li>a&lt;b", body)
+        self.files[:] = [{**cut, "filename": f"cut{n}"} for n in range(5)]
+        self.pull["changed_files"] = 5
+        body = self.ask()[1]
+        self.assertEqual(body.count("<li>cut"), signer.MOST_NAMED)
+        self.assertIn("<li>and 2 more, named below</li>", body)
 
     def test_only_the_default_branch_can_be_the_base(self):
         self.pull["base"]["ref"] = "prep"
