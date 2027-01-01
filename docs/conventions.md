@@ -11,6 +11,10 @@ repository can copy it next to its workflow. Its tests are one Python file,
 CI workflow that calls `owner-sign --verify`. The script defines its helpers
 first (`usage`, `die`, `validate`, `verify`) and runs the command at top level.
 
+`server/signer.py` is one Python file with the standard library only. It runs the
+script and `gh` as subprocesses, with a fixed environment, and has no signing or
+HTTP client code of its own.
+
 ## Config and environment
 
 The script reads its one setting, the signing key path, in a single line:
