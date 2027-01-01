@@ -3,7 +3,7 @@
 
 It listens on a Unix socket behind `tailscale serve`, shows one pull request
 and runs `owner-sign` when the owner presses Approve and sign. The signing key
-and the GitHub token stay with this service's user. A request is served only when
+and the GitHub App's key stay with this service's user. A request is served only when
 
 - the peer of the socket is root, which is the local tailscaled;
 - Tailscale names OWNER_SIGN_LOGIN as the sender (a tagged machine, such as an
@@ -23,11 +23,16 @@ The first start makes the signing key in STATE_DIRECTORY, so it never exists
 anywhere else. It approves nothing until its public half is on a repository's
 allowed-signers file.
 
+It reaches GitHub as a GitHub App. Each token lasts an hour and covers one
+repository, and only the one made for a signature can write.
+
 Settings: OWNER_SIGN_LOGIN, OWNER_SIGN_ORIGIN (this panel), OWNER_SIGN_PARENT
-(the embedding page), GH_TOKEN, GIT_USER_NAME and GIT_USER_EMAIL. systemd sets
-RUNTIME_DIRECTORY and STATE_DIRECTORY.
+(the embedding page), OWNER_SIGN_APP_ID, OWNER_SIGN_APP_KEY (the App's private
+key as PEM; its line breaks may be written as \\n), GIT_USER_NAME and
+GIT_USER_EMAIL. systemd sets RUNTIME_DIRECTORY and STATE_DIRECTORY.
 """
 
+import base64
 import html
 import json
 import os
@@ -39,7 +44,10 @@ import socketserver
 import struct
 import subprocess
 import sys
+import time
 import unicodedata
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -51,6 +59,9 @@ HEAD = re.compile(r"[0-9a-f]{7,40}")
 MOST_BODY = 4096
 MOST_PATCH = 60_000
 SECONDS = 60
+API = "https://api.github.com"
+READ = {"contents": "read", "pull_requests": "read"}
+WRITE = {"contents": "write", "pull_requests": "read", "workflows": "write"}
 # Control, format (bidi, zero width), line and paragraph separators, and code
 # points without a meaning.
 HIDDEN = {"Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs"}
@@ -109,8 +120,56 @@ class Refused(Exception):
     pass
 
 
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+class App:
+    """A GitHub App. key is the path of its private key."""
+
+    def __init__(self, app_id, key):
+        self.app_id = app_id
+        self.key = key
+
+    def jwt(self):
+        now = int(time.time())
+        claims = {"iat": now - 60, "exp": now + 540, "iss": self.app_id}
+        text = ".".join(b64url(json.dumps(part).encode()) for part in ({"alg": "RS256", "typ": "JWT"}, claims))
+        signed = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", self.key], input=text.encode(), capture_output=True, check=True,
+        )
+        return f"{text}.{b64url(signed.stdout)}"
+
+    def ask(self, path, jwt, body=None):
+        request = urllib.request.Request(
+            API + path,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": f"Bearer {jwt}", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+
+    def token(self, repo, permissions):
+        """A token for repo alone, with these permissions."""
+        jwt = self.jwt()
+        try:
+            installed = self.ask(f"/repos/{repo}/installation", jwt)["id"]
+            body = {"repositories": [repo.split("/")[1]], "permissions": permissions}
+            return self.ask(f"/app/installations/{installed}/access_tokens", jwt, body)["token"]
+        except urllib.error.HTTPError as e:
+            why = {
+                401: "GitHub does not accept the signer's App id and key.",
+                404: f"The signer's GitHub App is not installed on {repo}, or its App id is wrong.",
+                422: "The signer's GitHub App lacks a permission it needs.",
+            }.get(e.code, f"GitHub gave the signer no token: HTTP {e.code}.")
+            raise Refused(why) from None
+        except OSError:
+            raise Refused("GitHub did not answer.") from None
+
+
 class Signer:
-    def __init__(self, env, key):
+    def __init__(self, env, key, app):
+        self.app = app
         self.login = env["OWNER_SIGN_LOGIN"]
         self.origin = env["OWNER_SIGN_ORIGIN"]
         self.parent = env["OWNER_SIGN_PARENT"]
@@ -118,7 +177,6 @@ class Signer:
         self.env = {
             "PATH": env["PATH"],
             "HOME": str(Path(key).parent),
-            "GH_TOKEN": env["GH_TOKEN"],
             "OWNER_SIGNING_KEY": str(key),
             "GIT_AUTHOR_NAME": name,
             "GIT_AUTHOR_EMAIL": email,
@@ -126,9 +184,9 @@ class Signer:
             "GIT_COMMITTER_EMAIL": email,
         }
 
-    def run(self, *args):
+    def run(self, *args, token):
         process = subprocess.Popen(
-            args, env=self.env, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            args, env={**self.env, "GH_TOKEN": token}, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             start_new_session=True,
         )
         try:
@@ -141,25 +199,27 @@ class Signer:
             raise Refused((err.strip().splitlines() or ["no reason given"])[-1])
         return out
 
-    def api(self, path):
-        return json.loads(self.run("gh", "api", "--hostname", "github.com", path))
+    def api(self, path, token):
+        return json.loads(self.run("gh", "api", "--hostname", "github.com", path, token=token))
 
     def pull(self, ref):
         repo, number = REF.fullmatch(ref).groups()
-        pull = self.api(f"repos/{repo}/pulls/{number}")
+        token = self.app.token(repo, READ)
+        pull = self.api(f"repos/{repo}/pulls/{number}", token)
         if pull["state"] != "open":
             raise Refused("This pull request is not open.")
         if pull["base"]["ref"] != pull["base"]["repo"]["default_branch"]:
             raise Refused("This pull request does not go into the default branch.")
         # Read by commit, so a push between the two reads cannot swap the files.
         base, head = pull["base"]["sha"], pull["head"]["sha"]
-        files = self.api(f"repos/{repo}/compare/{base}...{head}").get("files", [])
+        files = self.api(f"repos/{repo}/compare/{base}...{head}", token).get("files", [])
         if len(files) != pull["changed_files"]:
             raise Refused("GitHub did not list every changed file. Read it on GitHub.")
         return pull, files
 
     def sign(self, ref, sha):
-        return self.run(str(CLI), ref, sha).split()[-1]
+        token = self.app.token(ref.split("#")[0], WRITE)
+        return self.run(str(CLI), ref, sha, token=token).split()[-1]
 
 
 def plain(text):
@@ -342,9 +402,13 @@ def signing_key(state):
 def main():
     os.umask(0o077)
     key = signing_key(os.environ["STATE_DIRECTORY"])
-    path = Path(os.environ["RUNTIME_DIRECTORY"]) / "sock"
+    runtime = Path(os.environ["RUNTIME_DIRECTORY"])
+    app_key = runtime / "app.pem"
+    app_key.write_text(os.environ["OWNER_SIGN_APP_KEY"].replace("\\n", "\n"))
+    signer = Signer(os.environ, key, App(os.environ["OWNER_SIGN_APP_ID"], app_key))
+    path = runtime / "sock"
     path.unlink(missing_ok=True)
-    with Server(str(path), handler(Signer(os.environ, key))) as server:
+    with Server(str(path), handler(signer)) as server:
         print(f"signer: serving {path}")
         server.serve_forever()
 

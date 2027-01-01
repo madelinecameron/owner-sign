@@ -1,13 +1,19 @@
+import base64
 import http.client
+import io
 import json
+import os
 from pathlib import Path
 import re
 import socket
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "server"))
@@ -55,9 +61,9 @@ class Panel(OwnerSign):
         )
         env = {
             **self.env, "OWNER_SIGN_LOGIN": LOGIN, "OWNER_SIGN_ORIGIN": PANEL, "OWNER_SIGN_PARENT": PARENT,
-            "GH_TOKEN": "token", "GIT_USER_NAME": "Test owner", "GIT_USER_EMAIL": "owner@example.invalid",
+            "GIT_USER_NAME": "Test owner", "GIT_USER_EMAIL": "owner@example.invalid",
         }
-        self.signer = signer.Signer(env, self.key)
+        self.signer = signer.Signer(env, self.key, mock.Mock(**{"token.return_value": "app-token"}))
         self.signer.env["GIT_CONFIG_NOSYSTEM"] = "1"
         self.path = str(self.root / "sock")
         self.server = signer.Server(self.path, signer.handler(self.signer))
@@ -147,7 +153,7 @@ class Panel(OwnerSign):
         mark = self.root / "late"
         with mock.patch.object(signer, "SECONDS", 0.3):
             with self.assertRaisesRegex(signer.Refused, "too long"):
-                self.signer.run("sh", "-c", f"(sleep 1; touch '{mark}') & wait")
+                self.signer.run("sh", "-c", f"(sleep 1; touch '{mark}') & wait", token="")
         time.sleep(1.2)
         self.assertFalse(mark.exists())
 
@@ -227,10 +233,73 @@ class Panel(OwnerSign):
             self.assertNotIn("<form", body)
             self.assertIn('"refused": true', body)
 
+    def test_only_a_signature_gets_a_token_that_can_write(self):
+        self.ask()
+        self.signer.app.token.assert_called_once_with("example/project", signer.READ)
+        self.signer.app.token.reset_mock()
+        self.assertEqual(self.post()[0], 200)
+        self.signer.app.token.assert_called_once_with("example/project", signer.WRITE)
+
+    def test_a_command_gets_the_app_token(self):
+        self.signer.run("sh", "-c", 'test "$GH_TOKEN" = sample', token="sample")
+
+    def test_no_token_means_no_button_and_no_signature(self):
+        self.signer.app.token.side_effect = signer.Refused("not installed on example/project")
+        status, body, _ = self.ask()
+        self.assertEqual(status, 502)
+        self.assertIn("not installed", body)
+        self.assertNotIn("<form", body)
+        self.assertEqual(self.post()[0], 409)
+        self.assertEqual(self.head(), self.reviewed)
+
     def test_the_secrets_are_not_in_a_page(self):
         for _, body, _ in (self.ask(), self.post(), self.post("0" * 40)):
+            self.assertNotIn("app-token", body)
             self.assertNotIn("PRIVATE KEY", body)
             self.assertNotIn(str(self.key), body)
+
+
+class App(unittest.TestCase):
+    def setUp(self):
+        self.key = Path(self.enterContext(tempfile.TemporaryDirectory())) / "app.pem"
+        self.openssl("genrsa", "-out", self.key, "2048")
+        self.app = signer.App("12", self.key)
+        self.asked = []
+
+    def openssl(self, *args, text=None):
+        subprocess.run(["openssl", *args], env={"PATH": os.environ["PATH"]}, input=text, check=True, capture_output=True)
+
+    def answer(self, request, timeout):
+        self.asked.append(request)
+        if request.full_url.endswith("/installation"):
+            return io.BytesIO(b'{"id": 34}')
+        return io.BytesIO(b'{"token": "short-lived"}')
+
+    def test_a_token_covers_one_repository(self):
+        with mock.patch.object(signer.urllib.request, "urlopen", self.answer):
+            self.assertEqual(self.app.token("example/project", signer.READ), "short-lived")
+        find, mint = self.asked
+        self.assertEqual(find.full_url, "https://api.github.com/repos/example/project/installation")
+        self.assertEqual(mint.full_url, "https://api.github.com/app/installations/34/access_tokens")
+        self.assertEqual(json.loads(mint.data), {"repositories": ["project"], "permissions": signer.READ})
+
+    def test_the_app_key_signs_the_request(self):
+        text, _, signature = self.app.jwt().rpartition(".")
+        head, claims = (json.loads(base64.urlsafe_b64decode(part + "==")) for part in text.split("."))
+        self.assertEqual(head["alg"], "RS256")
+        self.assertEqual(claims["iss"], "12")
+        self.assertLessEqual(claims["exp"] - claims["iat"], 600)
+        public, signed = self.key.with_name("public.pem"), self.key.with_name("signature")
+        self.openssl("rsa", "-in", self.key, "-pubout", "-out", public)
+        signed.write_bytes(base64.urlsafe_b64decode(signature + "=="))
+        self.openssl("dgst", "-sha256", "-verify", public, "-signature", signed, text=text.encode())
+
+    def test_a_refusal_says_what_to_fix(self):
+        for code, why in ((401, "App id and key"), (404, "not installed on example/project"), (422, "lacks a permission")):
+            error = urllib.error.HTTPError("https://api.github.com", code, "", {}, io.BytesIO())
+            with mock.patch.object(signer.urllib.request, "urlopen", side_effect=error):
+                with self.assertRaisesRegex(signer.Refused, why):
+                    self.app.token("example/project", signer.READ)
 
 
 del OwnerSign
