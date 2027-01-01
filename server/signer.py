@@ -117,7 +117,7 @@ if (form) {
   let timer, busy;
   const framed = parent !== self;
   const note = status.textContent;
-  let seen = false, pointer = null, asked = 0;
+  let known = false, seen = false, pointer = null, asked = 0;
   const arm = () => {
     clearTimeout(timer);
     button.disabled = true;
@@ -174,11 +174,26 @@ if (form) {
   if (framed) {
     const watch = new IntersectionObserver((entries) => {
       const last = entries.at(-1);
-      seen = last.isVisible === true && last.intersectionRatio === 1 && fits();
+      const now = last.isVisible === true && last.intersectionRatio === 1 && fits();
+      if (known && now === seen) return;
+      known = true;
+      seen = now;
       if (!busy) status.textContent = seen ? note : "Scroll until this whole box is in view to approve.";
       arm();
     }, {threshold: 1, trackVisibility: true, delay: 100});
-    if (watch.trackVisibility) watch.observe(document.querySelector("#ask"));
+    // The observer alone looks only every 100 ms, so a page could cover the name in between.
+    // Observing again makes it look at every frame. Frames that stop coming disarm the button.
+    const ask = document.querySelector("#ask");
+    let drawn = performance.now();
+    const look = () => {
+      const now = performance.now();
+      if (now - drawn > 100) arm();
+      drawn = now;
+      watch.unobserve(ask);
+      watch.observe(ask);
+      requestAnimationFrame(look);
+    };
+    if (watch.trackVisibility) look();
     else form.hidden = true;
     addEventListener("pointermove", follow);
     document.documentElement.addEventListener("pointerleave", () => (pointer = null));
