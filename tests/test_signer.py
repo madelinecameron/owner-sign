@@ -27,6 +27,7 @@ class Unix(http.client.HTTPConnection):
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
         self.sock.connect(self.path)
 
 
@@ -113,11 +114,11 @@ class Panel(OwnerSign):
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
 
     def test_hidden_characters_are_shown(self):
-        text = "@@\n+    # tidy\r    evil()\n+a\u2028-b\u202ec\u200b"
+        text = "@@\n+    # tidy\r    evil()\n+a\u2028-b\u202ec\u200b\u3164\ufe0f"
         self.assertEqual(
             signer.patch(text),
             '@@\n<span class="add">+    # tidy\\u000d    evil()</span>\n'
-            '<span class="add">+a\\u2028-b\\u202ec\\u200b</span>',
+            '<span class="add">+a\\u2028-b\\u202ec\\u200b\\u3164\\ufe0f</span>',
         )
         self.pull["title"] = "Fix \u202etxt"
         self.write_pull()
@@ -129,7 +130,7 @@ class Panel(OwnerSign):
         long = {**whole, "filename": "long", "patch": "@@\n+" + "x" * signer.MOST_PATCH}
         mode = {**whole, "filename": "mode", "additions": 0, "changes": 0, "patch": None}
         moved = {**mode, "filename": "moved", "status": "renamed", "previous_filename": "old"}
-        self.assertEqual([signer.complete(f) for f in (whole, cut, long, mode, moved)], [True, False, False, False, True])
+        self.assertEqual([signer.complete(f) for f in (whole, cut, long, mode, moved)], [True, False, False, False, False])
         body = self.ask()[1]
         self.assertLess(body.index("<li>logo.png</li>"), body.index("<form"))
         self.assertNotIn("<li>a&lt;b", body)
@@ -196,6 +197,14 @@ class Panel(OwnerSign):
         self.assertEqual(self.ask()[0], 403)
         self.assertEqual(self.post()[0], 403)
         self.assertEqual(self.head(), self.reviewed)
+
+    def test_a_stranger_is_refused_before_the_body_arrives(self):
+        connection = Unix(self.path)
+        self.addCleanup(connection.close)
+        connection.putrequest("POST", "/sign")
+        connection.putheader("Content-Length", "100")
+        connection.endheaders()
+        self.assertEqual(connection.getresponse().status, 403)
 
     def test_only_the_panel_itself_can_post(self):
         for origin in (None, PARENT, "https://evil.example.invalid", "null"):

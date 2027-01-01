@@ -54,6 +54,8 @@ SECONDS = 60
 # Control, format (bidi, zero width), line and paragraph separators, and code
 # points without a meaning.
 HIDDEN = {"Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs"}
+# Letters and marks that show as nothing: Hangul fillers and variation selectors.
+BLANK = {0x115F, 0x1160, 0x3164, 0xFFA0, *range(0xFE00, 0xFE10), *range(0xE0100, 0xE01F0)}
 STYLE = """
 :root{--ink:#181e27;--muted:#5a6575;--line:#dce0e4}
 *{box-sizing:border-box}
@@ -62,7 +64,7 @@ h1{font-size:18px;margin:0}
 p{margin:6px 0 12px;color:var(--muted);font-size:13px}
 details{border-top:1px solid var(--line);padding:10px 0}
 summary{cursor:pointer;color:#174acf;font-weight:560}
-pre{margin:10px 0 0;padding:12px;max-height:420px;overflow:auto;background:#20283a;color:#e8edf8;border-radius:6px;font:12px/1.6 monospace}
+pre{margin:10px 0 0;padding:12px;max-height:420px;overflow:auto;white-space:pre-wrap;background:#20283a;color:#e8edf8;border-radius:6px;font:12px/1.6 monospace}
 button,.button{display:inline-block;font:inherit;font-weight:560;color:#fff;background:#174acf;border:0;border-radius:6px;padding:10px 16px;cursor:pointer;text-decoration:none}
 button:disabled{opacity:.5}
 .warn{border:1px solid #e3b341;background:#fff8e1;border-radius:6px;padding:10px 14px;margin:0 0 14px}
@@ -165,7 +167,9 @@ def plain(text):
     as its code. GitHub breaks lines at LF only; a browser also breaks at CR."""
     return html.escape(
         "".join(
-            c if c in "\n\t" or unicodedata.category(c) not in HIDDEN else f"\\u{ord(c):04x}"
+            c
+            if c in "\n\t" or unicodedata.category(c) not in HIDDEN and ord(c) not in BLANK
+            else f"\\u{ord(c):04x}"
             for c in text
         )
     )
@@ -185,8 +189,6 @@ def patch(text):
 def complete(file):
     """Whether the page shows every changed line of file."""
     text = file.get("patch")
-    if file["status"] == "renamed" and not file["changes"]:
-        return True
     if not text or len(text) > MOST_PATCH:
         return False
     marks = [line[:1] for line in text.split("\n")]
@@ -208,6 +210,7 @@ def show(ref, pull, files, action):
             + "".join(f"<li>{name}</li>" for name in missing)
             + "</ul></div>"
         )
+    out.append("<p>File modes and symbolic links are not marked here.</p>")
     out.append(action)
     for file in files:
         name = plain(file["filename"])
@@ -303,11 +306,11 @@ def handler(signer):
 
         def do_POST(self):
             size = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(min(max(size, 0), MOST_BODY))
-            if not self.allowed() or size > MOST_BODY:
+            if not self.allowed() or not 0 <= size <= MOST_BODY:
                 self.close_connection = True
                 self.send_error(403)
                 return
+            body = self.rfile.read(size)
             form = parse_qs(body.decode(errors="replace"))
             ref, sha = (form.get(k, [""])[0] for k in ("ref", "sha"))
             if self.path != "/sign" or not REF.fullmatch(ref) or not SHA.fullmatch(sha):

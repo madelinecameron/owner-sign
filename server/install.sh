@@ -19,8 +19,8 @@ tailscale status --self --json |
 
 id owner-sign >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin owner-sign
 chown -R root:root "$root"
-chmod -R u=rwX,go=rX "$root"
 chmod 600 "$root/app.env"
+find "$root" ! -path "$root/app.env" ! -type l -exec chmod u=rwX,go=rX {} +
 chmod 755 "$root/owner-sign"
 install -m 644 "$root/server/owner-sign.service" /etc/systemd/system/owner-sign.service
 systemctl daemon-reload
