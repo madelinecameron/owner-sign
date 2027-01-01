@@ -5,6 +5,7 @@ import re
 import socket
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 from urllib.parse import quote, urlencode
@@ -33,19 +34,23 @@ class Panel(OwnerSign):
     def setUp(self):
         super().setUp()
         files = [
-            {"filename": "a<b>.txt", "status": "modified", "additions": 1, "deletions": 1, "patch": "@@\n-old\n+<new>"},
-            {"filename": "logo.png", "status": "added", "additions": 0, "deletions": 0},
+            {
+                "filename": "a<b>.txt", "status": "modified", "additions": 1, "deletions": 1, "changes": 2,
+                "patch": "@@\n-old\n+<new>",
+            },
+            {"filename": "logo.png", "status": "added", "additions": 0, "deletions": 0, "changes": 0},
         ]
         self.pull = {
             "state": "open", "title": "Change <files>", "changed_files": 2, "additions": 1, "deletions": 1,
-            "user": {"login": "agent"}, "base": {"ref": "main"}, "head": {"sha": self.reviewed},
+            "user": {"login": "agent"}, "base": {"ref": "main", "sha": "b" * 40, "repo": {"default_branch": "main"}}, "head": {"sha": self.reviewed},
         }
-        (self.root / "files.json").write_text(json.dumps([files]))
+        self.write_files(files)
         self.write_pull()
         gh = self.root / "bin/gh"
         gh.write_text(
             f'#!/bin/sh\ncase "$*" in\n"pr view"*) printf "%s\\n" review;;\n'
-            f"*/files*) cat '{self.root}/files.json';;\napi*) cat '{self.root}/pull.json';;\n*) exit 1;;\nesac\n"
+            f"*/compare/{'b' * 40}...{self.reviewed}) cat '{self.root}/files.json';;\n"
+            f"\"api --hostname github.com repos/\"*/pulls/7) cat '{self.root}/pull.json';;\n*) exit 1;;\nesac\n"
         )
         env = {
             **self.env, "OWNER_SIGN_LOGIN": LOGIN, "OWNER_SIGN_ORIGIN": PANEL, "OWNER_SIGN_PARENT": PARENT,
@@ -63,13 +68,18 @@ class Panel(OwnerSign):
         self.uid = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def write_files(self, files):
+        (self.root / "files.json").write_text(json.dumps({"files": files}))
+
     def write_pull(self):
         (self.root / "pull.json").write_text(json.dumps(self.pull))
 
-    def ask(self, method="GET", path=None, body=None, login=LOGIN, origin=PANEL):
+    def ask(self, method="GET", path=None, body=None, login=LOGIN, origin=PANEL, dest="document"):
         connection = Unix(self.path)
         self.addCleanup(connection.close)
         headers = {"Tailscale-User-Login": login} if login else {}
+        if dest:
+            headers["Sec-Fetch-Dest"] = dest
         if method == "POST" and origin:
             headers["Origin"] = origin
         connection.request(method, path or "/?ref=" + quote(REF, safe=""), body, headers)
@@ -83,13 +93,62 @@ class Panel(OwnerSign):
         return self.run_command("git", "--git-dir", str(self.remote), "rev-parse", "review").stdout.strip()
 
     def test_the_panel_shows_the_change_escaped(self):
-        status, body, headers = self.ask()
+        status, body, headers = self.ask(dest="iframe")
         self.assertEqual(status, 200)
         for text in ("Change &lt;files&gt;", "a&lt;b&gt;.txt", "+&lt;new&gt;", "No text diff", self.reviewed):
             self.assertIn(text, body)
         self.assertNotIn("<new>", body)
         self.assertIn(f"frame-ancestors {PARENT}", headers["Content-Security-Policy"])
         self.assertIsNone(headers["Access-Control-Allow-Origin"])
+
+    def test_the_framed_panel_cannot_sign(self):
+        for dest in ("iframe", None):
+            _, body, _ = self.ask(dest=dest)
+            self.assertNotIn("<form", body)
+            self.assertIn(f"head={self.reviewed}", body)
+            self.assertEqual(self.post(dest=dest)[0], 403)
+        self.assertEqual(self.head(), self.reviewed)
+        _, body, headers = self.ask()
+        self.assertIn("<form", body)
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+
+    def test_hidden_characters_are_shown(self):
+        text = "@@\n+    # tidy\r    evil()\n+a\u2028-b\u202ec\u200b"
+        self.assertEqual(
+            signer.patch(text),
+            '@@\n<span class="add">+    # tidy\\u000d    evil()</span>\n'
+            '<span class="add">+a\\u2028-b\\u202ec\\u200b</span>',
+        )
+        self.pull["title"] = "Fix \u202etxt"
+        self.write_pull()
+        self.assertIn("Fix \\u202etxt", self.ask()[1])
+
+    def test_files_not_fully_shown_are_named_above_the_button(self):
+        whole = {"filename": "whole", "status": "modified", "additions": 1, "deletions": 0, "changes": 1, "patch": "@@\n+x"}
+        cut = {**whole, "filename": "cut", "additions": 2, "changes": 2}
+        long = {**whole, "filename": "long", "patch": "@@\n+" + "x" * signer.MOST_PATCH}
+        mode = {**whole, "filename": "mode", "additions": 0, "changes": 0, "patch": None}
+        moved = {**mode, "filename": "moved", "status": "renamed", "previous_filename": "old"}
+        self.assertEqual([signer.complete(f) for f in (whole, cut, long, mode, moved)], [True, False, False, False, True])
+        body = self.ask()[1]
+        self.assertLess(body.index("<li>logo.png</li>"), body.index("<form"))
+        self.assertNotIn("<li>a&lt;b", body)
+
+    def test_only_the_default_branch_can_be_the_base(self):
+        self.pull["base"]["ref"] = "prep"
+        self.write_pull()
+        status, body, _ = self.ask()
+        self.assertEqual(status, 502)
+        self.assertIn("default branch", body)
+        self.assertNotIn("<form", body)
+
+    def test_a_command_that_hangs_is_stopped_with_its_children(self):
+        mark = self.root / "late"
+        with mock.patch.object(signer, "SECONDS", 0.3):
+            with self.assertRaisesRegex(signer.Refused, "too long"):
+                self.signer.run("sh", "-c", f"(sleep 1; touch '{mark}') & wait")
+        time.sleep(1.2)
+        self.assertFalse(mark.exists())
 
     def test_the_owner_signs_the_commit_shown(self):
         status, body, _ = self.post()

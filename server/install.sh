@@ -6,8 +6,20 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 port=${OWNER_SIGN_PORT:-8444}
 
+die() {
+  printf 'install.sh: %s\n' "$1" >&2
+  exit 1
+}
+
+[ "$root" = /srv/owner-sign ] || die "run it from /srv/owner-sign, not $root"
+# Without a tag, every process on this host has the owner's login.
+tailscale status --self --json |
+  python3 -Ic 'import json, sys; sys.exit(not json.load(sys.stdin)["Self"].get("Tags"))' ||
+  die 'this host has no Tailscale tag'
+
 id owner-sign >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin owner-sign
-chown root:root "$root/app.env"
+chown -R root:root "$root"
+chmod -R u=rwX,go=rX "$root"
 chmod 600 "$root/app.env"
 chmod 755 "$root/owner-sign"
 install -m 644 "$root/server/owner-sign.service" /etc/systemd/system/owner-sign.service

@@ -8,8 +8,12 @@ and the GitHub token stay with this service's user. A request is served only whe
 - the peer of the socket is root, which is the local tailscaled;
 - Tailscale names OWNER_SIGN_LOGIN as the sender (a tagged machine, such as an
   agent's, has no login);
-- a signature is posted from this panel itself, not from the page that embeds
-  it. OWNER_SIGN_PARENT may embed the panel and nothing else.
+- a signature is posted from this panel itself, in a window of its own.
+  OWNER_SIGN_PARENT may embed the panel, but the embedded one has no button: a
+  page can put a transparent frame under the owner's pointer.
+
+Only a pull request into the default branch can be signed: a signature names
+the pull request, whose base can be changed later.
 
 A signature covers the exact commit the panel showed: `owner-sign` refuses a
 branch that moved. A page that asks about one version adds &head=SHA, the start
@@ -29,14 +33,16 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import struct
 import subprocess
 import sys
+import unicodedata
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 CLI = Path(__file__).resolve().parents[1] / "owner-sign"
 REF = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)")
@@ -44,6 +50,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 HEAD = re.compile(r"[0-9a-f]{7,40}")
 MOST_BODY = 4096
 MOST_PATCH = 60_000
+SECONDS = 60
+# Control, format (bidi, zero width), line and paragraph separators, and code
+# points without a meaning.
+HIDDEN = {"Cc", "Cf", "Zl", "Zp", "Cn", "Co", "Cs"}
 STYLE = """
 :root{--ink:#181e27;--muted:#5a6575;--line:#dce0e4}
 *{box-sizing:border-box}
@@ -53,18 +63,43 @@ p{margin:6px 0 12px;color:var(--muted);font-size:13px}
 details{border-top:1px solid var(--line);padding:10px 0}
 summary{cursor:pointer;color:#174acf;font-weight:560}
 pre{margin:10px 0 0;padding:12px;max-height:420px;overflow:auto;background:#20283a;color:#e8edf8;border-radius:6px;font:12px/1.6 monospace}
-button{font:inherit;font-weight:560;color:#fff;background:#174acf;border:0;border-radius:6px;padding:10px 16px;cursor:pointer}
+button,.button{display:inline-block;font:inherit;font-weight:560;color:#fff;background:#174acf;border:0;border-radius:6px;padding:10px 16px;cursor:pointer;text-decoration:none}
+button:disabled{opacity:.5}
+.warn{border:1px solid #e3b341;background:#fff8e1;border-radius:6px;padding:10px 14px;margin:0 0 14px}
+.warn ul{margin:6px 0 0;padding-left:20px}
 form p{margin:8px 0 14px}
 .add{color:#8fe0b0}.del{color:#ffb0a8}
 """
 TELL = """
-const tell = (more) => parent.postMessage({...%s, height: document.documentElement.offsetHeight, ...more}, %s);
+const told = %s;
+const tell = (more) => parent !== self && parent.postMessage({...told, height: document.documentElement.offsetHeight, ...more}, %s);
 new ResizeObserver(() => tell()).observe(document.documentElement);
-document.querySelector("form")?.addEventListener("submit", (e) => {
-  const button = e.target.querySelector("button");
-  button.textContent = "Signing\\u2026";
-  setTimeout(() => (button.disabled = true));
+addEventListener("message", (e) => {
+  if (e.origin === location.origin && e.data.signed && e.data.ref === told.ref) tell({signed: e.data.signed, head: e.data.head});
 });
+if (told.signed && opener) {
+  opener.postMessage(told, location.origin);
+  setTimeout(close, 1500);
+}
+const form = document.querySelector("form");
+if (form) {
+  const button = form.querySelector("button");
+  let timer;
+  const arm = () => {
+    clearTimeout(timer);
+    button.disabled = true;
+    if (document.hasFocus()) timer = setTimeout(() => (button.disabled = false), 1000);
+  };
+  addEventListener("focus", arm);
+  addEventListener("blur", arm);
+  arm();
+  form.addEventListener("submit", () => {
+    removeEventListener("focus", arm);
+    removeEventListener("blur", arm);
+    button.textContent = "Signing\\u2026";
+    setTimeout(() => (button.disabled = true));
+  });
+}
 """
 
 
@@ -90,21 +125,33 @@ class Signer:
         }
 
     def run(self, *args):
-        result = subprocess.run(args, env=self.env, text=True, capture_output=True, timeout=60)
-        if result.returncode:
-            raise Refused((result.stderr.strip().splitlines() or ["no reason given"])[-1])
-        return result.stdout
+        process = subprocess.Popen(
+            args, env=self.env, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            out, err = process.communicate(timeout=SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            raise Refused("GitHub took too long. Check the pull request before you try again.") from None
+        if process.returncode:
+            raise Refused((err.strip().splitlines() or ["no reason given"])[-1])
+        return out
 
-    def api(self, path, *args):
-        return json.loads(self.run("gh", "api", "--hostname", "github.com", path, *args))
+    def api(self, path):
+        return json.loads(self.run("gh", "api", "--hostname", "github.com", path))
 
     def pull(self, ref):
         repo, number = REF.fullmatch(ref).groups()
         pull = self.api(f"repos/{repo}/pulls/{number}")
-        pages = self.api(f"repos/{repo}/pulls/{number}/files?per_page=100", "--paginate", "--slurp")
-        files = [file for page in pages for file in page]
         if pull["state"] != "open":
             raise Refused("This pull request is not open.")
+        if pull["base"]["ref"] != pull["base"]["repo"]["default_branch"]:
+            raise Refused("This pull request does not go into the default branch.")
+        # Read by commit, so a push between the two reads cannot swap the files.
+        base, head = pull["base"]["sha"], pull["head"]["sha"]
+        files = self.api(f"repos/{repo}/compare/{base}...{head}").get("files", [])
         if len(files) != pull["changed_files"]:
             raise Refused("GitHub did not list every changed file. Read it on GitHub.")
         return pull, files
@@ -113,42 +160,86 @@ class Signer:
         return self.run(str(CLI), ref, sha).split()[-1]
 
 
+def plain(text):
+    """text escaped, with each character that can hide or reorder text shown
+    as its code. GitHub breaks lines at LF only; a browser also breaks at CR."""
+    return html.escape(
+        "".join(
+            c if c in "\n\t" or unicodedata.category(c) not in HIDDEN else f"\\u{ord(c):04x}"
+            for c in text
+        )
+    )
+
+
 def patch(text):
     lines = []
-    for line in text[:MOST_PATCH].splitlines():
+    for line in text[:MOST_PATCH].split("\n"):
         kind = {"+": "add", "-": "del"}.get(line[:1])
-        line = html.escape(line)
+        line = plain(line)
         lines.append(f'<span class="{kind}">{line}</span>' if kind else line)
     if len(text) > MOST_PATCH:
         lines.append("The rest of this file is on GitHub.")
     return "\n".join(lines)
 
 
-def show(ref, pull, files):
+def complete(file):
+    """Whether the page shows every changed line of file."""
+    text = file.get("patch")
+    if file["status"] == "renamed" and not file["changes"]:
+        return True
+    if not text or len(text) > MOST_PATCH:
+        return False
+    marks = [line[:1] for line in text.split("\n")]
+    return (marks.count("+"), marks.count("-")) == (file["additions"], file["deletions"])
+
+
+def show(ref, pull, files, action):
+    """The page for one version of a pull request. action is the form that
+    signs it, or the link to the page that has the form."""
+    missing = [plain(f["filename"]) for f in files if not complete(f)]
     out = [
-        f"<h1>{html.escape(pull['title'])}</h1>",
-        f"<p>{html.escape(ref)} by {html.escape(pull['user']['login'])} into {html.escape(pull['base']['ref'])}"
+        f"<h1>{plain(pull['title'])}</h1>",
+        f"<p>{plain(ref)} by {plain(pull['user']['login'])} into {plain(pull['base']['ref'])}"
         f" · {pull['head']['sha'][:12]} · {len(files)} files, +{pull['additions']} −{pull['deletions']}</p>",
     ]
-    out.append(
-        f'<form method="post" action="/sign"><input type="hidden" name="ref" value="{html.escape(ref)}">'
-        f'<input type="hidden" name="sha" value="{pull["head"]["sha"]}"><button>Approve and sign</button>'
-        "<p>Signs exactly this version. A later push needs a new signature.</p></form>"
-    )
-    for file in files:
-        name = html.escape(file["filename"])
-        if file.get("previous_filename"):
-            name = f"{html.escape(file['previous_filename'])} → {name}"
-        body = patch(file["patch"]) if file.get("patch") else "No text diff. Read it on GitHub."
+    if missing:
         out.append(
-            f"<details><summary>{name} <small>{file['status']} +{file['additions']} −{file['deletions']}</small>"
+            '<div class="warn"><b>Not fully shown here. Read on GitHub before you sign:</b><ul>'
+            + "".join(f"<li>{name}</li>" for name in missing)
+            + "</ul></div>"
+        )
+    out.append(action)
+    for file in files:
+        name = plain(file["filename"])
+        if file.get("previous_filename"):
+            name = f"{plain(file['previous_filename'])} → {name}"
+        body = patch(file["patch"]) if file.get("patch") else "No text diff. The file is binary, too large, or only its mode or name changed."
+        out.append(
+            f"<details><summary>{name} <small>{plain(file['status'])} +{file['additions']} −{file['deletions']}</small>"
             f"</summary><pre>{body}</pre></details>"
         )
     return "".join(out)
 
 
+def sign_form(ref, sha):
+    return (
+        f'<form method="post" action="/sign"><input type="hidden" name="ref" value="{html.escape(ref)}">'
+        f'<input type="hidden" name="sha" value="{sha}"><button disabled>Approve and sign</button>'
+        "<p>Signs exactly this version. A later push needs a new signature.</p></form>"
+    )
+
+
+def sign_link(ref, sha):
+    return (
+        f'<a class="button" href="/?{html.escape(urlencode({"ref": ref, "head": sha}))}" target="_blank" rel="opener">'
+        "Review and sign</a><p>Opens the signer in its own window.</p>"
+    )
+
+
 def handler(signer):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
         def address_string(self):
             return "tailscale-serve"
 
@@ -157,10 +248,16 @@ def handler(signer):
             _, uid, _ = struct.unpack("3i", peer)
             if uid or self.headers.get_all("Tailscale-User-Login", []) != [signer.login]:
                 return False
-            return self.command == "GET" or self.headers.get_all("Origin", []) == [signer.origin]
+            own = self.headers.get_all("Origin", []) == [signer.origin]
+            return self.command == "GET" or own and self.alone()
+
+        def alone(self):
+            """Whether the browser shows this page in a window of its own."""
+            return self.headers.get_all("Sec-Fetch-Dest", []) == ["document"]
 
         def page(self, status, body, **told):
             nonce = secrets.token_urlsafe(16)
+            framed_by = "'none'" if self.alone() else signer.parent
             script = TELL % (json.dumps(told).replace("<", "\\u003c"), json.dumps(signer.parent))
             data = (
                 f'<!doctype html><html lang="en"><meta charset="utf-8"><title>Sign</title><style nonce="{nonce}">{STYLE}'
@@ -174,13 +271,13 @@ def handler(signer):
             self.send_header(
                 "Content-Security-Policy",
                 f"default-src 'none'; style-src 'nonce-{nonce}'; script-src 'nonce-{nonce}'; "
-                f"form-action 'self'; base-uri 'none'; frame-ancestors {signer.parent}",
+                f"form-action 'self'; base-uri 'none'; frame-ancestors {framed_by}",
             )
             self.end_headers()
             self.wfile.write(data)
 
         def refuse(self, status, reason, **told):
-            self.page(status, f"<h1>Not signed</h1><p>{html.escape(reason)}</p>", refused=True, **told)
+            self.page(status, f"<h1>Not signed</h1><p>{plain(reason)}</p>", refused=True, **told)
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -199,8 +296,9 @@ def handler(signer):
                     self.refuse(409, "This pull request has a newer version than the one you were asked about.",
                                 ref=ref, moved=True)
                     return
-                self.page(200, show(ref, pull, files), ref=ref)
-            except (Refused, subprocess.TimeoutExpired) as e:
+                action = (sign_form if self.alone() else sign_link)(ref, pull["head"]["sha"])
+                self.page(200, show(ref, pull, files, action), ref=ref)
+            except Refused as e:
                 self.refuse(502, str(e), ref=ref)
 
         def do_POST(self):
@@ -217,7 +315,7 @@ def handler(signer):
                 return
             try:
                 signed = signer.sign(ref, sha)
-            except (Refused, subprocess.TimeoutExpired) as e:
+            except Refused as e:
                 print(f"signer: {ref} at {sha} not signed: {e}", file=sys.stderr)
                 self.refuse(409, str(e), ref=ref)
                 return

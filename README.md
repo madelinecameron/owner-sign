@@ -77,8 +77,9 @@ Use the exact GitHub `OWNER/REPO` spelling.
 
 - The page makes its own key on that host at the first start. The key never leaves it, and approves nothing until you add its public half to a repository's allowed-signers file. The installer prints that half.
 - The GitHub token needs Contents write and Pull requests read, and Workflows write to sign changes to workflow files.
-- It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403.
-- Only the page itself can ask for a signature. The dashboard that frames it (`OWNER_SIGN_PARENT`) cannot.
+- It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403. Every process on a machine without a tag counts as you, so give each machine that runs agents a tag.
+- Only the page itself, in its own window, can ask for a signature. Inside the dashboard that frames it (`OWNER_SIGN_PARENT`) it shows the change and a link to that window, and has no button.
+- It signs only a pull request into the default branch, and lists the files it cannot show in full.
 - It signs the exact commit it showed, with the same checks as the command.
 
 Anyone with root on that host, or who can change what is deployed there, can use the key. Protect this path the way you protect your allowed-signers file. The settings are listed at the top of `server/signer.py`; put them in `app.env` next to `owner-sign` in `/srv/owner-sign` and run `server/install.sh` as root.
