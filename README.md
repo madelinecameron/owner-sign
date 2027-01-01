@@ -77,7 +77,7 @@ Use the exact GitHub `OWNER/REPO` spelling.
 
 - The passkey stays in your password manager or device. The host holds no signing key.
 - An approval is an SSH signature over the repository, the pull request number, the default branch and the exact commit. It is worth nothing on another pull request or commit. To take one back, push a new commit or request changes: deleting the comment is not enough, because someone may have a copy.
-- The page reaches GitHub as a GitHub App of yours, not as your account. Give the App Contents read and Pull requests write, no webhook, and install it on the repositories you approve for. Each token lasts an hour and covers one repository.
+- The page reaches GitHub as a GitHub App of yours, not as your account. Give the App Contents read and Pull requests write, no webhook, and install it on the repositories you approve for. The page does not start while the App has any other permission. Each token lasts an hour and covers one repository.
 - It listens on a Unix socket behind `tailscale serve` and answers only your Tailscale login. A tagged machine has no login, so it gets 403. Every process on a machine without a tag counts as you, so give each machine that runs agents a tag.
 - A browser lets every page on the same host name ask for the passkey, whatever its port. Your CI must check that the signature came from your page (below).
 - The button shows only in a window you opened from the page itself or from the address bar. Inside the dashboard that frames it (`OWNER_SIGN_PARENT`) it shows the change and a link to that window, and has no button.

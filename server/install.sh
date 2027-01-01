@@ -27,7 +27,7 @@ systemctl enable owner-sign.service
 systemctl restart owner-sign.service
 tailscale serve --bg --https="$port" unix:/run/owner-sign/sock
 for _ in $(seq 20); do
-  [ -S /run/owner-sign/sock ] && break
+  [ -S /run/owner-sign/sock ] && exit
   sleep 0.5
 done
-systemctl is-active owner-sign.service
+die 'the page did not start; see journalctl -u owner-sign.service'
